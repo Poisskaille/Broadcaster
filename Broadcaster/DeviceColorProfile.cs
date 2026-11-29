@@ -27,9 +27,16 @@ namespace Broadcaster
         public int SharpenAmount { get; set; } = 30; // -100 à 100 : flou / neutre / sharpen GPU
         // Off / FXAA / SMAA. Neutre pour les profils existants (rétrocompatible JSON).
         public string AntiAliasingMode { get; set; } = "Off";
-        // Standard = reconstruction chroma historique ; Bicubic / Adaptive = meilleure interpolation.
+        // Standard = bilinear, Bicubic = spatial, Adaptive = chroma edges,
+        // LumaGuided = luminance-guided chroma reconstruction (NV12/P010).
         // Valeurs neutres pour les anciens JSON et pour le profil d'usine.
         public string ChromaUpsamplingMode { get; set; } = "Standard";
+        // Applied only when the preview is larger than the source. Previous
+        // Bilinear sampling can be selected to compare quality/performance.
+        // Bilinear / CatmullRom / AdaptiveSharp. AdaptiveSharp uses a display-resolution
+        // edge/contrast-adaptive sharpening pass after Catmull-Rom (RCAS-style,
+        // not AMD's reference FidelityFX EASU/RCAS implementation).
+        public string UpscalingFilter { get; set; } = "CatmullRom";
         public bool DebandEnabled { get; set; } = false;
         public int DebandStrength { get; set; } = 30; // 0..100, effet désactivé par défaut
         public string SourceFormat { get; set; } = "Auto"; // Auto / YUY2 / NV12 / MJPEG
@@ -54,6 +61,7 @@ namespace Broadcaster
             SharpenAmount = SharpenAmount,
             AntiAliasingMode = AntiAliasingMode,
             ChromaUpsamplingMode = ChromaUpsamplingMode,
+            UpscalingFilter = UpscalingFilter,
             DebandEnabled = DebandEnabled,
             DebandStrength = DebandStrength,
             SourceFormat = SourceFormat,

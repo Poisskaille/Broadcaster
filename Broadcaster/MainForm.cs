@@ -23,6 +23,14 @@ namespace Broadcaster
         private long _lastPresentedSamples = -1;
         private long _lastGeneratedSamples = -1;
 
+        // Changing volume must never tear down Media Foundation or the D3D11 renderer.
+        // Only persist after the user stops pressing +/- for a short period.
+        private readonly System.Windows.Forms.Timer _volumeSaveTimer = new System.Windows.Forms.Timer { Interval = 800 };
+        private bool _volumeSavePending;
+        private bool _volumeSaveErrorShown;
+        private long _lastVolumeStepTick;
+        private VolumeLevelOverlay _volumeOverlay;
+
         // Replay : tampon vidéo/audio des dernières secondes (désactivé par défaut).
         private readonly ReplayClipRecorder _clipRecorder = new ReplayClipRecorder();
         private readonly System.Windows.Forms.Timer _clipRegionTimer =
@@ -76,10 +84,11 @@ namespace Broadcaster
             Shown += MainForm_Shown;
             FormClosing += MainForm_FormClosing;
             ResizeEnd += MainForm_ResizeEnd;
-            Move += (s, e) => PositionDebugOverlay();
-            SizeChanged += (s, e) => PositionDebugOverlay();
+            Move += (s, e) => { PositionDebugOverlay(); PositionVolumeOverlay(); };
+            SizeChanged += (s, e) => { PositionDebugOverlay(); PositionVolumeOverlay(); };
             _debugRefreshTimer.Tick += (s, e) => RefreshDebugOverlay();
             _sleepTimer.Tick += (s, e) => RefreshSleepGuard();
+            _volumeSaveTimer.Tick += (s, e) => PersistVolumeIfNeeded();
 
             _capture.OnError += message =>
             {
@@ -197,6 +206,7 @@ namespace Broadcaster
             bool firstPress = (message.LParam.ToInt64() & 0x40000000) == 0;
             // Le raccourci des Options doit rester accessible même si la capture
             // a échoué et même si le composant vidéo possède le focus clavier.
+            if (HandleVolumeKey(pressed, !firstPress)) return true;
             if (pressed == _config.Bindings.OpenMenu)
             {
                 if (firstPress) OpenOptions();
@@ -212,11 +222,13 @@ namespace Broadcaster
         // de configuration des raccourcis, donc toute touche assignable fonctionne ici.
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
-            if (_config != null)
+            if (_config != null && !_isOptionsOpen)
             {
                 // Bit 30 de lParam = touche déjà enfoncée avant ce message (répétition
                 // automatique). On l'ignore : maintenir R ne doit pas relancer en rafale.
                 bool isRepeat = (msg.LParam.ToInt64() & 0x40000000) != 0;
+
+                if (HandleVolumeKey(keyData, isRepeat)) return true;
 
                 Action action = null;
                 if (keyData == KeyBindings.ReservedKey) action = () => { ToggleFullscreen(); ReloadCapture(); };
@@ -233,6 +245,78 @@ namespace Broadcaster
                 }
             }
             return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        // Direct change of the application's WASAPI session level (not the
+        // Windows master volume). These bindings work with or without capture.
+        private bool HandleVolumeKey(Keys pressed, bool isRepeat)
+        {
+            if (_config == null) return false;
+            int direction;
+            if (pressed == _config.Bindings.VolumeUp) direction = 1;
+            else if (pressed == _config.Bindings.VolumeDown) direction = -1;
+            else return false;
+
+            long now = Stopwatch.GetTimestamp();
+            // Auto-repeat is useful for holding a volume key, but limit it to
+            // roughly 12 steps/second so the audio session is not hammered.
+            if (!isRepeat || now - _lastVolumeStepTick >= Stopwatch.Frequency / 12)
+            {
+                _lastVolumeStepTick = now;
+                ChangeVolume(direction);
+            }
+            return true;
+        }
+
+        private void ChangeVolume(int direction)
+        {
+            int oldPercent = Math.Max(0, Math.Min(100, (int)Math.Round(_config.Volume * 100f)));
+            int newPercent = Math.Max(0, Math.Min(100, oldPercent + direction * 5));
+            // Show the OSD even at 0% or 100%: this confirms the key worked.
+            ShowVolumeLevel(newPercent);
+            if (oldPercent == newPercent) return;
+
+            _config.Volume = newPercent / 100f;
+            _capture.SetVolume(_config.Volume); // no Start/Stop/ReloadCapture
+            _volumeSavePending = true;
+            _volumeSaveTimer.Stop();
+            _volumeSaveTimer.Start();
+        }
+
+        private void ShowVolumeLevel(int percent)
+        {
+            if (_isOptionsOpen || !Visible || WindowState == FormWindowState.Minimized ||
+                !_renderSurface.IsHandleCreated) return;
+            if (_volumeOverlay == null || _volumeOverlay.IsDisposed)
+                _volumeOverlay = new VolumeLevelOverlay();
+            Rectangle surface = _renderSurface.RectangleToScreen(_renderSurface.ClientRectangle);
+            _volumeOverlay.ShowLevel(this, percent, surface);
+        }
+
+        private void PositionVolumeOverlay()
+        {
+            if (_volumeOverlay == null || _volumeOverlay.IsDisposed || !_volumeOverlay.Visible ||
+                !_renderSurface.IsHandleCreated) return;
+            if (_isOptionsOpen || WindowState == FormWindowState.Minimized)
+            {
+                _volumeOverlay.Hide();
+                return;
+            }
+            _volumeOverlay.MoveOver(_renderSurface.RectangleToScreen(_renderSurface.ClientRectangle));
+        }
+
+        private void PersistVolumeIfNeeded()
+        {
+            _volumeSaveTimer.Stop();
+            if (!_volumeSavePending || _config == null) return;
+            _volumeSavePending = false;
+            if (!AppConfig.TrySaveVolume(_config.Volume, out string error) && !_volumeSaveErrorShown)
+            {
+                _volumeSaveErrorShown = true;
+                MessageBox.Show(this,
+                    Localization.T("Impossible de sauvegarder le volume :") + " " + error,
+                    "Broadcaster", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
 
         private void ReloadCapture()
@@ -403,11 +487,13 @@ namespace Broadcaster
         // --- Options ---
         private void OpenOptions()
         {
+            PersistVolumeIfNeeded();
             // Le curseur doit être visible pour utiliser la fenêtre d'options ; on restaure l'état après.
             bool cursorWasHidden = _cursorHidden;
             SetCursorHidden(false);
             _isOptionsOpen = true;
             _debugOverlay?.Hide();
+            _volumeOverlay?.Hide();
             _clipRecorder.SetCaptureBounds(Rectangle.Empty);
             _clipRecorder.ClearBuffer();
 
@@ -555,7 +641,7 @@ namespace Broadcaster
                 try
                 {
                     _capture.Start(videoDevice, audioOutputDevice, audioCaptureDevice, _renderSurface.Handle,
-                        _config.Width, _config.Height, activeProfile, _config.CaptureTargetFps, _config.PreviewVsync, AppConfig.InterpolationFactor(_config.FrameInterpolation));
+                        _config.Width, _config.Height, activeProfile, _config.CaptureTargetFps, _config.PreviewVsync, AppConfig.InterpolationFactor(_config.FrameInterpolation), _config.DebugChromaView);
                 }
                 catch (Exception)
                 {
@@ -564,7 +650,7 @@ namespace Broadcaster
                     if (!TrySwitchActiveFormatToAuto(out ColorProfile automaticProfile)) throw;
                     activeProfile = automaticProfile;
                     _capture.Start(videoDevice, audioOutputDevice, audioCaptureDevice, _renderSurface.Handle,
-                        _config.Width, _config.Height, activeProfile, _config.CaptureTargetFps, _config.PreviewVsync, AppConfig.InterpolationFactor(_config.FrameInterpolation));
+                        _config.Width, _config.Height, activeProfile, _config.CaptureTargetFps, _config.PreviewVsync, AppConfig.InterpolationFactor(_config.FrameInterpolation), _config.DebugChromaView);
                 }
                 _unrecoverableErrorShown = false;
                 _capture.SetVolume(_config.Volume);
@@ -720,6 +806,8 @@ namespace Broadcaster
                 e.Cancel = true;
                 return;
             }
+            PersistVolumeIfNeeded();
+            _volumeSaveTimer.Dispose();
             _discordPresence.Dispose();
             _sleepTimer.Stop();
             _sleepTimer.Dispose();
@@ -728,6 +816,8 @@ namespace Broadcaster
             _debugRefreshTimer.Dispose();
             _debugOverlay?.Close();
             _debugOverlay?.Dispose();
+            _volumeOverlay?.Dispose();
+            _volumeOverlay = null;
             _debugMonitor?.Dispose();
             Application.RemoveMessageFilter(this);
             _clipRegionTimer.Stop();

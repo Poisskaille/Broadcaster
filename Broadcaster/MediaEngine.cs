@@ -106,6 +106,8 @@ namespace Broadcaster
         public long PresentedVideoSamples => _gpuRenderer == null ? -1 : _gpuRenderer.PresentedSamples;
         public long GeneratedVideoSamples => _gpuRenderer == null ? -1 : _gpuRenderer.GeneratedSamples;
         public double MeasuredGpuFps => _gpuRenderer?.MeasuredFps ?? 0.0;
+        public string ActiveGpuPipelineStatus => _gpuRenderer?.ActiveGpuPipelineStatus ??
+            "EVR Windows (pas de post-traitement DX11 de Broadcaster)";
         private Topology _videoTopology;
         private MediaSource _videoSource;
         // IMFActivate conserve l'instance activée jusqu'à ShutdownObject().
@@ -142,7 +144,7 @@ namespace Broadcaster
 
         public void Start(VideoDeviceInfo videoDevice, AudioDeviceInfo audioOutputDevice, AudioCaptureDeviceInfo audioCaptureDevice,
                            IntPtr renderHwnd, int targetWidth, int targetHeight, ColorProfile videoSettings = null,
-                           int captureTargetFps = 0, bool previewVsync = false, int interpolationFactor = 1)
+                           int captureTargetFps = 0, bool previewVsync = false, int interpolationFactor = 1, int chromaDebugView = 0)
         {
             Stop();
 
@@ -155,13 +157,17 @@ namespace Broadcaster
             _videoSettings = videoSettings != null && !videoSettings.IsDefault ? videoSettings : null;
             // The default EVR path cannot interpolate. Use a neutral GPU profile
             // without enabling sharpening/color effects if interpolation is requested.
-            if (interpolationFactor > 1 && _videoSettings == null)
-                _videoSettings = new ColorProfile { Name = "Preview interpolation", IsDefault = false,
+            if ((interpolationFactor > 1 || chromaDebugView > 0) && _videoSettings == null)
+                _videoSettings = new ColorProfile { Name = "Preview GPU diagnostic", IsDefault = false,
                     GpuEnhancementsEnabled = false, SourceFormat = "Auto" };
 
             try
             {
-                StartVideoSession(videoDevice, renderHwnd, targetWidth, targetHeight, captureTargetFps, previewVsync, interpolationFactor);
+                // The colour A/B view measures only the chroma algorithm. Frame
+                // interpolation changes the displayed image and hides differences;
+                // disable it temporarily without changing the saved user setting.
+                int effectiveInterpolationFactor = chromaDebugView > 0 ? 1 : interpolationFactor;
+                StartVideoSession(videoDevice, renderHwnd, targetWidth, targetHeight, captureTargetFps, previewVsync, effectiveInterpolationFactor, chromaDebugView);
 
                 if (audioCaptureDevice?.Activate != null)
                     StartAudioSession(audioCaptureDevice);
@@ -204,7 +210,7 @@ namespace Broadcaster
             }
         }
 
-        private void StartVideoSession(VideoDeviceInfo videoDevice, IntPtr renderHwnd, int targetWidth, int targetHeight, int targetFps, bool previewVsync, int interpolationFactor)
+        private void StartVideoSession(VideoDeviceInfo videoDevice, IntPtr renderHwnd, int targetWidth, int targetHeight, int targetFps, bool previewVsync, int interpolationFactor, int chromaDebugView)
         {
             FrameGenerationDebugLog.StartSession(DebugLogFlags.CaptureSession, "Video session");
             FrameGenerationDebugLog.Log(DebugLogFlags.CaptureSession, Localization.F("StartVideoSession device={0} requested={1}x{2} targetFps={3} interpolation=X{4} vsync={5}",
@@ -233,7 +239,7 @@ namespace Broadcaster
                     break;
                 }
                 D3D11CaptureRenderer renderer = null;
-                renderer = new D3D11CaptureRenderer(_videoSource, renderHwnd, _videoSettings, _selectedSourceFps, previewVsync, interpolationFactor,
+                renderer = new D3D11CaptureRenderer(_videoSource, renderHwnd, _videoSettings, _selectedSourceFps, previewVsync, interpolationFactor, chromaDebugView,
                     () => { if (ReferenceEquals(_gpuRenderer, renderer)) OnVideoSessionStarted?.Invoke(); },
                     message => { if (ReferenceEquals(_gpuRenderer, renderer)) OnVideoRenderFailure?.Invoke(message); });
                 _gpuRenderer = renderer;
@@ -277,41 +283,72 @@ namespace Broadcaster
             if (_videoProcAmp == null || string.IsNullOrEmpty(ActiveVideoSymbolicLink))
                 return null;
 
+            // Never manufacture an all-zero hardware profile when a ProcAmp read
+            // failed. Zero is NOT the neutral contrast/saturation on many UVC cards.
             var snapshot = new ColorProfile();
-            _videoProcAmp.TryGet(VideoProcAmpProperty.Brightness, out var b); snapshot.Brightness = b;
-            _videoProcAmp.TryGet(VideoProcAmpProperty.Contrast, out var c); snapshot.Contrast = c;
-            _videoProcAmp.TryGet(VideoProcAmpProperty.Hue, out var h); snapshot.Hue = h;
-            _videoProcAmp.TryGet(VideoProcAmpProperty.Saturation, out var s); snapshot.Saturation = s;
-
+            if (!TryReadHardwareValue(VideoProcAmpProperty.Brightness, out var b) ||
+                !TryReadHardwareValue(VideoProcAmpProperty.Contrast, out var c) ||
+                !TryReadHardwareValue(VideoProcAmpProperty.Hue, out var h) ||
+                !TryReadHardwareValue(VideoProcAmpProperty.Saturation, out var s))
+            {
+                FrameGenerationDebugLog.Log(DebugLogFlags.CaptureSession,
+                    "ProcAmp: some hardware values are unavailable; not persisting invented zeros as factory defaults.");
+                return DeviceColorProfileStore.Load(ActiveVideoSymbolicLink);
+            }
+            snapshot.Brightness = b;
+            snapshot.Contrast = c;
+            snapshot.Hue = h;
+            snapshot.Saturation = s;
             return DeviceColorProfileStore.EnsureFactoryProfileExists(ActiveVideoSymbolicLink, ActiveVideoFriendlyName, snapshot);
+        }
+
+        private bool TryReadHardwareValue(VideoProcAmpProperty property, out int value)
+        {
+            value = 0;
+            if (_videoProcAmp == null) return false;
+            if (_videoProcAmp.TryGet(property, out value)) return true;
+            if (_videoProcAmp.TryGetRange(property, out var limits))
+            {
+                value = limits.Default;
+                return true;
+            }
+            return false;
+        }
+
+        private void ApplyHardwareColor(VideoProcAmpProperty property, int value, bool factoryDefaults)
+        {
+            if (_videoProcAmp == null || !_videoProcAmp.TryGetRange(property, out var limits)) return;
+            // The real driver's ProcAmp default is authoritative. Old JSON files
+            // from the USB-port migration might contain bogus 0/0/0/0 snapshots.
+            int wanted = factoryDefaults ? limits.Default : Math.Max(limits.Min, Math.Min(limits.Max, value));
+            if (!_videoProcAmp.TryGet(property, out var current) || current != wanted)
+                _videoProcAmp.TrySet(property, wanted);
         }
 
         public void ApplyColorCorrection(ColorProfile profile, int attemptsLeft = 20)
         {
-            if (_videoProcAmp == null || profile == null)
-                return;
+            if (_videoProcAmp == null || profile == null) return;
+            ApplyHardwareColor(VideoProcAmpProperty.Brightness, profile.Brightness, profile.IsDefault);
+            ApplyHardwareColor(VideoProcAmpProperty.Contrast, profile.Contrast, profile.IsDefault);
+            ApplyHardwareColor(VideoProcAmpProperty.Hue, profile.Hue, profile.IsDefault);
+            ApplyHardwareColor(VideoProcAmpProperty.Saturation, profile.Saturation, profile.IsDefault);
 
-            _videoProcAmp.TrySet(VideoProcAmpProperty.Brightness, profile.Brightness);
-            _videoProcAmp.TrySet(VideoProcAmpProperty.Contrast, profile.Contrast);
-            _videoProcAmp.TrySet(VideoProcAmpProperty.Hue, profile.Hue);
-            _videoProcAmp.TrySet(VideoProcAmpProperty.Saturation, profile.Saturation);
-
-            // Après un démarrage à froid (redémarrage Windows), le pilote peut ne pas être
-            // totalement prêt même une fois SessionStarted levé. On vérifie avec un Get,
-            // et on retente un peu plus tard si la valeur n'a pas été acceptée.
-            bool confirmed = _videoProcAmp.TryGet(VideoProcAmpProperty.Brightness, out var actual)
-                              && actual == profile.Brightness;
-
-            if (!confirmed && attemptsLeft > 0)
+            // Some devices do not accept settings at the first boot; retry only
+            // if a supported brightness control actually rejects the requested value.
+            if (attemptsLeft > 0 && _videoProcAmp.TryGetRange(VideoProcAmpProperty.Brightness, out var limits))
             {
-                var retryTimer = new System.Windows.Forms.Timer { Interval = 400 };
-                retryTimer.Tick += (s, e) =>
+                int wanted = profile.IsDefault ? limits.Default : Math.Max(limits.Min, Math.Min(limits.Max, profile.Brightness));
+                if (!_videoProcAmp.TryGet(VideoProcAmpProperty.Brightness, out var actual) || actual != wanted)
                 {
-                    retryTimer.Stop();
-                    retryTimer.Dispose();
-                    ApplyColorCorrection(profile, attemptsLeft - 1);
-                };
-                retryTimer.Start();
+                    var retryTimer = new System.Windows.Forms.Timer { Interval = 400 };
+                    retryTimer.Tick += (s, e) =>
+                    {
+                        retryTimer.Stop();
+                        retryTimer.Dispose();
+                        ApplyColorCorrection(profile, attemptsLeft - 1);
+                    };
+                    retryTimer.Start();
+                }
             }
         }
 
@@ -406,6 +443,19 @@ namespace Broadcaster
                             throw new InvalidOperationException(Localization.F(
                                 "Le pilote a remplacé le format demandé {0} par {1}.",
                                 candidate.Format, actualFormat));
+                        ulong actualDimensions = (ulong)accepted.Get(MediaTypeAttributeKeys.FrameSize);
+                        int actualWidth = (int)(actualDimensions >> 32);
+                        int actualHeight = (int)(actualDimensions & 0xFFFFFFFF);
+                        ulong actualRate = (ulong)accepted.Get(MediaTypeAttributeKeys.FrameRate);
+                        uint rateNum = (uint)(actualRate >> 32);
+                        uint rateDen = (uint)actualRate;
+                        double actualFps = rateDen == 0 ? 0 : (double)rateNum / rateDen;
+                        if (actualWidth != candidate.Width || actualHeight != candidate.Height ||
+                            actualFps < 1 || Math.Abs(actualFps - candidate.Fps) > 0.1)
+                            throw new InvalidOperationException(Localization.F(
+                                "Le pilote a renégocié {0}x{1}@{2:0.##} au lieu de {3}x{4}@{5:0.##}.",
+                                actualWidth, actualHeight, actualFps,
+                                candidate.Width, candidate.Height, candidate.Fps));
                     }
                     chosen = candidate;
                     break;

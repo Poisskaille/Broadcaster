@@ -19,15 +19,49 @@ namespace Broadcaster
         private static string _cachedPath;
         private static DebugLogFlags _enabled = DebugLogFlags.None;
 
+        public static string LogDirectory
+        {
+            get
+            {
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Broadcaster");
+                Directory.CreateDirectory(dir);
+                return dir;
+            }
+        }
+
         public static string LogPath
         {
             get
             {
                 if (!string.IsNullOrEmpty(_cachedPath)) return _cachedPath;
-                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Broadcaster");
-                Directory.CreateDirectory(dir);
-                _cachedPath = Path.Combine(dir, "frame-generation.log");
+                _cachedPath = Path.Combine(LogDirectory, "frame-generation.log");
                 return _cachedPath;
+            }
+        }
+
+        // Only remove the managed diagnostic log and its rotated backup.
+        // Never delete config.ini, the Discord settings, video clips or screenshots.
+        public static bool TryClearLogs(out int deleted, out string error)
+        {
+            deleted = 0;
+            lock (Sync)
+            {
+                try
+                {
+                    foreach (string path in new[] { LogPath, LogPath + ".bak" })
+                    {
+                        if (!File.Exists(path)) continue;
+                        File.Delete(path);
+                        deleted++;
+                    }
+                    error = null;
+                    return true;
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    error = ex.Message;
+                    return false;
+                }
             }
         }
 

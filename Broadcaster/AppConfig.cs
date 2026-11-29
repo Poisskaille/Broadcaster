@@ -29,6 +29,8 @@ namespace Broadcaster
         public bool DebugLogCaptureSession { get; set; } = false;
         public bool DebugLogFrameGeneration { get; set; } = false;
         public bool DebugLogDiscordPresence { get; set; } = false;
+        // 0=disabled, 1=split Standard/LumaGuided, 2=amplified absolute RGB delta.
+        public int DebugChromaView { get; set; } = 0;
         // Off / X2 / X3 / X4 / X5. Does not modify HDMI capture FPS.
         public string FrameInterpolation { get; set; } = "Off";
 
@@ -166,6 +168,29 @@ namespace Broadcaster
             }
         }
 
+        // Volume shortcuts update only the volume key; avoid rewriting Discord
+        // settings and all other preferences on each key press.
+        public static bool TrySaveVolume(float volume0to1, out string error)
+        {
+            lock (ConfigSync)
+            {
+                try
+                {
+                    var values = ReadIni(ConfigPath);
+                    float clamped = Math.Max(0f, Math.Min(1f, volume0to1));
+                    values["Volume"] = clamped.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    WriteAtomic(ConfigPath, values);
+                    error = null;
+                    return true;
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    error = ex.Message;
+                    return false;
+                }
+            }
+        }
+
         public static AppConfig Load()
         {
             var config = new AppConfig();
@@ -202,6 +227,8 @@ namespace Broadcaster
                     config.DebugLogFrameGeneration = frameLog;
                 if (values.TryGetValue("DebugLogDiscordPresence", out var debugDiscord) && bool.TryParse(debugDiscord, out var discordLog))
                     config.DebugLogDiscordPresence = discordLog;
+                if (values.TryGetValue("DebugChromaView", out var chromaView) && int.TryParse(chromaView, out var view))
+                    config.DebugChromaView = Math.Max(0, Math.Min(2, view));
                 if (values.TryGetValue("FrameInterpolation", out var interpolation))
                     config.FrameInterpolation = InterpolationFactor(interpolation) > 1 ? "X" + InterpolationFactor(interpolation) : "Off";
                 if (values.TryGetValue("DiscordEnabled", out var dpEnable) && bool.TryParse(dpEnable, out var dpOn)) config.DiscordPresence.Enabled = dpOn;
@@ -222,6 +249,8 @@ namespace Broadcaster
                 config.Bindings.Screenshot = ParseKey(values, "Key_Screenshot", config.Bindings.Screenshot);
                 // On conserve les anciens raccourcis, puis on choisit une touche libre pour les clips.
                 config.Bindings.Clip = ParseKey(values, "Key_Clip", config.Bindings.Clip);
+                config.Bindings.VolumeUp = ParseKey(values, "Key_VolumeUp", config.Bindings.VolumeUp);
+                config.Bindings.VolumeDown = ParseKey(values, "Key_VolumeDown", config.Bindings.VolumeDown);
                 if (!values.ContainsKey("Key_Screenshot") ||
                     config.Bindings.Screenshot == config.Bindings.OpenMenu ||
                     config.Bindings.Screenshot == config.Bindings.Reload ||
@@ -236,6 +265,8 @@ namespace Broadcaster
                     config.Bindings.Clip == config.Bindings.ToggleCursor ||
                     config.Bindings.Clip == config.Bindings.Screenshot)
                     config.Bindings.Clip = KeyBindings.ChooseClipKey(config.Bindings);
+
+                KeyBindings.EnsureVolumeKeys(config.Bindings);
 
                 if (values.TryGetValue("Language", out var lang))
                     config.Language = Localization.NormalizeMode(lang);
@@ -294,6 +325,7 @@ namespace Broadcaster
                     Put("DebugLogCaptureSession", DebugLogCaptureSession);
                     Put("DebugLogFrameGeneration", DebugLogFrameGeneration);
                     Put("DebugLogDiscordPresence", DebugLogDiscordPresence);
+                    Put("DebugChromaView", Math.Max(0, Math.Min(2, DebugChromaView)));
                     Put("FrameInterpolation", FrameInterpolation);
                     PutDiscord(values, DiscordPresence);
                     Put("DisplayDeviceName", DisplayDeviceName);
@@ -303,6 +335,8 @@ namespace Broadcaster
                     Put("Key_ToggleCursor", Bindings.ToggleCursor);
                     Put("Key_Screenshot", Bindings.Screenshot);
                     Put("Key_Clip", Bindings.Clip);
+                    Put("Key_VolumeUp", Bindings.VolumeUp);
+                    Put("Key_VolumeDown", Bindings.VolumeDown);
                     Put("ClipsEnabled", ClipsEnabled);
                     Put("ClipDurationSeconds", ClipDurationSeconds);
                     Put("ClipTargetFps", ClipTargetFps);

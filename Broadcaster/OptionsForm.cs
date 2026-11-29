@@ -126,6 +126,22 @@ namespace Broadcaster
             ForeColor = Color.DimGray,
             MaximumSize = new Size(620, 0)
         };
+        private readonly Button _openDebugFolderButton = new Button
+        {
+            Text = "Ouvrir le dossier des logs", AutoSize = true
+        };
+        private readonly Button _clearDebugLogsButton = new Button
+        {
+            Text = "Vider les logs", AutoSize = true
+        };
+        private readonly ComboBox _chromaDebugCombo = new ComboBox
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList, Width = 560
+        };
+        private readonly Label _debugGpuStatus = new Label
+        {
+            AutoSize = true, MaximumSize = new Size(615, 0), ForeColor = Color.DimGray
+        };
 
         // --- Onglet Vidéo ---
         private readonly ComboBox _profileCombo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
@@ -182,7 +198,11 @@ namespace Broadcaster
         };
         private readonly ComboBox _chromaCombo = new ComboBox
         {
-            DropDownStyle = ComboBoxStyle.DropDownList, Width = 205
+            DropDownStyle = ComboBoxStyle.DropDownList, Width = 280
+        };
+        private readonly ComboBox _upscalingCombo = new ComboBox
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList, Width = 385
         };
         private readonly CheckBox _debandEnabled = new CheckBox
         {
@@ -285,6 +305,7 @@ namespace Broadcaster
             _debugLogCaptureCheck.Checked = _initialConfig.DebugLogCaptureSession;
             _debugLogFrameGenCheck.Checked = _initialConfig.DebugLogFrameGeneration;
             _debugLogDiscordCheck.Checked = _initialConfig.DebugLogDiscordPresence;
+            _chromaDebugCombo.SelectedIndex = Math.Max(0, Math.Min(2, _initialConfig.DebugChromaView));
             Localization.TranslateControls(this);
             AcceptButton = _okButton;
             CancelButton = _cancelButton;
@@ -306,7 +327,7 @@ namespace Broadcaster
             _newProfileButton.Click += (s, e) => CreateNewProfile();
             _renameProfileButton.Click += (s, e) => RenameSelectedProfile();
             _deleteProfileButton.Click += (s, e) => DeleteSelectedProfile();
-            _videoFpsTimer.Tick += (s, e) => { UpdateActiveVideoStatus(); UpdateDiscordStatus(); };
+            _videoFpsTimer.Tick += (s, e) => { UpdateActiveVideoStatus(); UpdateDiscordStatus(); UpdateGpuDebugStatus(); };
             UpdateDiscordStatus();
             _showCaptureModes.Click += (s, e) => ShowCaptureModes();
             _videoFpsTimer.Start();
@@ -352,13 +373,16 @@ namespace Broadcaster
             tabs.TabPages.Add(generalTab);
             tabs.TabPages.Add(videoTab);
             var extrasTab = new TabPage("Extras") { AutoScroll = true };
+            var discordTab = new TabPage("Discord") { AutoScroll = true };
             var debugTab = new TabPage("Debug") { AutoScroll = true };
             tabs.TabPages.Add(extrasTab);
+            tabs.TabPages.Add(discordTab);
             tabs.TabPages.Add(debugTab);
 
             BuildExtrasTab(extrasTab);
             BuildGeneralTab(generalTab);
             BuildVideoTab(videoTab);
+            BuildDiscordTab(discordTab);
             BuildDebugTab(debugTab);
 
             _okButton.Location = new Point(510, 675);
@@ -382,11 +406,139 @@ namespace Broadcaster
             _debugLogFrameGenCheck.Location = new Point(15, 92);
             _debugLogDiscordCheck.Location = new Point(15, 126);
             _debugLogsHint.Location = new Point(35, 165);
+            _openDebugFolderButton.Location = new Point(15, 235);
+            _clearDebugLogsButton.Location = new Point(225, 235);
+            _chromaDebugCombo.Items.AddRange(new object[]
+            {
+                Localization.T("Désactivé — rendu normal"),
+                Localization.T("Comparaison A/B — gauche Standard / droite Guidé (même image)"),
+                Localization.T("Différences amplifiées ×8 — noir = identique, clair = différent")
+            });
+            var chromaDebugTitle = new Label
+            {
+                Text = "Diagnostic de reconstruction NV12 / P010 (actif après Appliquer) :",
+                AutoSize = true, Location = new Point(15, 290)
+            };
+            _chromaDebugCombo.Location = new Point(35, 316);
+            var chromaDebugInfo = new Label
+            {
+                Text = "Mode diagnostic uniquement : désactive les autres filtres GPU et l'interpolation temporairement. " +
+                    "N'affecte pas le mode de capture et ne nécessite pas les logs. " +
+                    "Sans NV12/P010, le diagnostic est inactif.",
+                AutoSize = true, MaximumSize = new Size(610, 0),
+                ForeColor = Color.DimGray, Location = new Point(35, 351)
+            };
+            var gpuStatusTitle = new Label
+            {
+                Text = "Pipeline vidéo réellement actif :",
+                AutoSize = true, Location = new Point(15, 410)
+            };
+            _debugGpuStatus.Location = new Point(35, 438);
+            UpdateGpuDebugStatus();
+            page.Controls.Add(chromaDebugTitle);
+            page.Controls.Add(_chromaDebugCombo);
+            page.Controls.Add(chromaDebugInfo);
+            page.Controls.Add(gpuStatusTitle);
+            page.Controls.Add(_debugGpuStatus);
+            _openDebugFolderButton.Click += (s, e) => OpenDebugFolder();
+            _clearDebugLogsButton.Click += (s, e) => ClearDebugLogs();
             page.Controls.Add(title);
             page.Controls.Add(_debugLogCaptureCheck);
             page.Controls.Add(_debugLogFrameGenCheck);
             page.Controls.Add(_debugLogDiscordCheck);
             page.Controls.Add(_debugLogsHint);
+            page.Controls.Add(_openDebugFolderButton);
+            page.Controls.Add(_clearDebugLogsButton);
+        }
+
+        private void UpdateGpuDebugStatus()
+        {
+            _debugGpuStatus.Text = _captureSession?.ActiveGpuPipelineStatus ?? "Aucune capture en cours";
+        }
+
+        private void BuildDiscordTab(TabPage page)
+        {
+            page.AutoScroll = true;
+            var title = new Label
+            {
+                Text = "Présence Discord",
+                Font = new Font(Font, FontStyle.Bold),
+                AutoSize = true,
+                Location = new Point(15, 18)
+            };
+            _discordPresenceHint.Location = new Point(15, 52);
+            _discordPresenceButton.Location = new Point(15, 95);
+            _discordPresenceStatus.Location = new Point(15, 143);
+            var saveHint = new Label
+            {
+                Text = "Les paramètres Discord sont enregistrés dès la validation de leur fenêtre, sans redémarrer la capture.",
+                AutoSize = true,
+                MaximumSize = new Size(600, 0),
+                ForeColor = Color.DimGray,
+                Location = new Point(15, 200)
+            };
+            _discordPresenceButton.Click += (s, e) => OpenDiscordSettings();
+            page.Controls.AddRange(new Control[]
+            {
+                title, _discordPresenceHint, _discordPresenceButton, _discordPresenceStatus, saveHint
+            });
+        }
+
+        private void OpenDiscordSettings()
+        {
+            using (var dialog = new DiscordPresenceOptionsForm(_discordSettings))
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                // Independent immediate save: no need to apply all Options.
+                if (!AppConfig.TrySaveDiscordPresence(dialog.Result, out string saveError))
+                {
+                    MessageBox.Show(this,
+                        Localization.T("Impossible de sauvegarder la présence Discord :") + " " + saveError,
+                        "Broadcaster", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                _discordSettings = dialog.Result.Clone();
+                _initialConfig.DiscordPresence = _discordSettings.Clone();
+                _discordService?.Apply(_discordSettings);
+                UpdateDiscordStatus();
+            }
+        }
+
+        private void OpenDebugFolder()
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = FrameGenerationDebugLog.LogDirectory,
+                    UseShellExecute = true
+                });
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this,
+                    Localization.F("Impossible d'ouvrir le dossier des logs : {0}", ex.Message),
+                    "Broadcaster", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private void ClearDebugLogs()
+        {
+            if (MessageBox.Show(this,
+                    Localization.T("Supprimer le journal de debug et sa sauvegarde ?"),
+                    "Broadcaster", MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question) != DialogResult.Yes)
+                return;
+            if (!FrameGenerationDebugLog.TryClearLogs(out int deleted, out string error))
+            {
+                MessageBox.Show(this,
+                    Localization.F("Impossible de vider les logs : {0}", error),
+                    "Broadcaster", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            MessageBox.Show(this,
+                Localization.F("Fichiers de logs supprimés : {0}", deleted),
+                "Broadcaster", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
         private void PopulateLanguageCombo()
@@ -496,38 +648,12 @@ namespace Broadcaster
             });
             _interpolationCombo.SelectedIndex = AppConfig.InterpolationFactor(_initialConfig.FrameInterpolation) - 1;
             _interpolationHint.Location = new Point(35, 579);
-            _discordPresenceButton.Location = new Point(15, 634);
-            _discordPresenceHint.Location = new Point(35, 671);
-            _discordPresenceStatus.Location = new Point(35, 704);
-            _discordPresenceButton.Click += (s, e) =>
-            {
-                using (var dialog = new DiscordPresenceOptionsForm(_discordSettings))
-                {
-                    if (dialog.ShowDialog(this) == DialogResult.OK)
-                    {
-                        // Enregistrement immediat : ne depend plus du bouton OK des
-                        // Options generales. Evite les pertes lors des mises a jour.
-                        if (!AppConfig.TrySaveDiscordPresence(dialog.Result, out string saveError))
-                        {
-                            MessageBox.Show(this,
-                                Localization.T("Impossible de sauvegarder la présence Discord :") + " " + saveError,
-                                "Broadcaster", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                            return;
-                        }
-                        _discordSettings = dialog.Result.Clone();
-                        _initialConfig.DiscordPresence = _discordSettings.Clone();
-                        _discordService?.Apply(_discordSettings);
-                        UpdateDiscordStatus();
-                    }
-                }
-            };
             page.Controls.AddRange(new Control[] {
                 _enableClipsCheck, _clipDurationLabel, _clipDurationInput,
                 _clipFpsLabel, _clipFpsCombo, _clipQualityLabel, _clipQualityCombo,
                 _clipInfoLabel, _openClipsButton,
                 _debugOverlayCheck, _debugOverlayHint,
-                _preventSleepCheck, _interpolationLabel, _interpolationCombo, _interpolationHint,
-                _discordPresenceButton, _discordPresenceHint, _discordPresenceStatus
+                _preventSleepCheck, _interpolationLabel, _interpolationCombo, _interpolationHint
             });
             RefreshClipControls();
 
@@ -844,16 +970,17 @@ namespace Broadcaster
 
             // Traitements indépendants du format natif : Standard conserve le rendu
             // actuel, Bicubic/Adaptive ne modifient que l'interpolation chromatique.
-            var cleanupGroup = new GroupBox { Text = "Nettoyage de l'image (GPU)", Location = new Point(12, 530), Size = new Size(635, 183) };
+            var cleanupGroup = new GroupBox { Text = "Nettoyage et redimensionnement (GPU)", Location = new Point(12, 530), Size = new Size(635, 226) };
             cleanupGroup.Controls.Add(new Label { Text = "Reconstruction chromatique :", AutoSize = true, Location = new Point(14, 27) });
             _chromaCombo.Location = new Point(180, 23);
             _chromaCombo.Items.Add(new SourceChoice("Standard", Localization.T("Standard (actuel)")));
             _chromaCombo.Items.Add(new SourceChoice("Bicubic", Localization.T("Bicubique (qualité)")));
             _chromaCombo.Items.Add(new SourceChoice("Adaptive", Localization.T("Adaptatif (contours)")));
+            _chromaCombo.Items.Add(new SourceChoice("LumaGuided", Localization.T("Guidé par la luminance (NV12/P010)")));
             cleanupGroup.Controls.Add(_chromaCombo);
             cleanupGroup.Controls.Add(new Label
             {
-                Text = "Interpolation YUY2/NV12 ; le mode avancé peut coûter plus en 4K/120 FPS.",
+                Text = "Guide luminance : limite le débordement des couleurs sur les bords NV12 ; coût GPU supérieur.",
                 AutoSize = true, Location = new Point(14, 55), MaximumSize = new Size(600, 0), ForeColor = Color.DimGray
             });
             _debandEnabled.Location = new Point(14, 94);
@@ -864,9 +991,15 @@ namespace Broadcaster
             _debandStrength.ValueChanged += (s, e) => _debandValue.Text = _debandStrength.Value + " %";
             _debandValue.Location = new Point(555, 146);
             cleanupGroup.Controls.AddRange(new Control[] { _debandStrength, _debandValue });
+            cleanupGroup.Controls.Add(new Label { Text = "Upscaling (image agrandie) :", AutoSize = true, Location = new Point(14, 185) });
+            _upscalingCombo.Location = new Point(220, 180);
+            _upscalingCombo.Items.Add(new SourceChoice("Bilinear", "Bilinéaire (rapide / ancien rendu)"));
+            _upscalingCombo.Items.Add(new SourceChoice("CatmullRom", "Catmull-Rom (qualité / anti-halos)"));
+            _upscalingCombo.Items.Add(new SourceChoice("AdaptiveSharp", Localization.T("Catmull-Rom + netteté adaptative (RCAS-like)")));
+            cleanupGroup.Controls.Add(_upscalingCombo);
             page.Controls.Add(cleanupGroup);
 
-            var sourceGroup = new GroupBox { Text = "Qualité de la source HDMI", Location = new Point(12, 719), Size = new Size(635, 162) };
+            var sourceGroup = new GroupBox { Text = "Qualité de la source HDMI", Location = new Point(12, 762), Size = new Size(635, 162) };
             AddChoices(_sourceFormatCombo, "Auto", "YUY2", "UYVY", "NV12", "RGB32", "P010", "MJPEG", "H264", "HEVC");
             AddChoices(_yuvMatrixCombo, "Auto", "BT.709", "BT.601");
             AddChoices(_yuvRangeCombo, "Auto", "Limited", "Full");
@@ -885,7 +1018,7 @@ namespace Broadcaster
             UpdateActiveVideoStatus();
             sourceGroup.Controls.Add(_sourceFormatStatus);
             page.Controls.Add(sourceGroup);
-            page.AutoScrollMinSize = new Size(0, 900);
+            page.AutoScrollMinSize = new Size(0, 950);
 
             page.Controls.Add(profileLabel);
             page.Controls.Add(_profileCombo);
@@ -1054,6 +1187,7 @@ namespace Broadcaster
             _sharpenAmount.Value = Clamp(profile.SharpenAmount, -100, 100);
             SelectChoice(_antiAliasingCombo, profile.AntiAliasingMode ?? "Off");
             SelectChoice(_chromaCombo, profile.ChromaUpsamplingMode ?? "Standard");
+            SelectChoice(_upscalingCombo, profile.UpscalingFilter ?? "CatmullRom");
             _debandEnabled.Checked = editable && profile.DebandEnabled;
             _debandStrength.Value = Clamp(profile.DebandStrength, 0, 100);
             SelectChoice(_sourceFormatCombo, profile.SourceFormat);
@@ -1075,6 +1209,7 @@ namespace Broadcaster
             p.SharpenAmount = _sharpenAmount.Value;
             p.AntiAliasingMode = SelectedChoice(_antiAliasingCombo);
             p.ChromaUpsamplingMode = SelectedChoice(_chromaCombo);
+            p.UpscalingFilter = SelectedChoice(_upscalingCombo);
             p.DebandEnabled = _debandEnabled.Checked;
             p.DebandStrength = _debandStrength.Value;
             p.SourceFormat = SelectedChoice(_sourceFormatCombo);
@@ -1095,6 +1230,7 @@ namespace Broadcaster
             _sharpenAmount.Enabled = effectsEditable && _sharpenEnabled.Checked;
             _antiAliasingCombo.Enabled = effectsEditable;
             _chromaCombo.Enabled = effectsEditable;
+            _upscalingCombo.Enabled = effectsEditable;
             _debandEnabled.Enabled = effectsEditable;
             _debandStrength.Enabled = effectsEditable && _debandEnabled.Checked;
             _debandValue.Text = _debandStrength.Value + " %";
@@ -1312,6 +1448,7 @@ namespace Broadcaster
                 DebugLogCaptureSession = _debugLogCaptureCheck.Checked,
                 DebugLogFrameGeneration = _debugLogFrameGenCheck.Checked,
                 DebugLogDiscordPresence = _debugLogDiscordCheck.Checked,
+                DebugChromaView = Math.Max(0, _chromaDebugCombo.SelectedIndex),
                 FrameInterpolation = _interpolationCombo.SelectedIndex <= 0 ? "Off" : "X" + (_interpolationCombo.SelectedIndex + 1),
                 DiscordPresence = _discordSettings.Clone(),
                 DisplayDeviceName = _orderedScreens[_screenCombo.SelectedIndex].DeviceName,

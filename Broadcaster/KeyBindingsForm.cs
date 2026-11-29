@@ -16,6 +16,9 @@ namespace Broadcaster
         public Keys ToggleCursor { get; set; } = Keys.T;
         public Keys Screenshot { get; set; } = Keys.F12;
         public Keys Clip { get; set; } = Keys.F10;
+        // Independent volume shortcuts. Numpad + / - work on any Windows keyboard layout.
+        public Keys VolumeUp { get; set; } = Keys.Add;
+        public Keys VolumeDown { get; set; } = Keys.Subtract;
 
         public KeyBindings Clone() => new KeyBindings
         {
@@ -23,12 +26,14 @@ namespace Broadcaster
             Reload = Reload,
             ToggleCursor = ToggleCursor,
             Screenshot = Screenshot,
-            Clip = Clip
+            Clip = Clip,
+            VolumeUp = VolumeUp,
+            VolumeDown = VolumeDown
         };
 
         public bool IsValid()
         {
-            var all = new[] { OpenMenu, Reload, ToggleCursor, Screenshot, Clip };
+            var all = new[] { OpenMenu, Reload, ToggleCursor, Screenshot, Clip, VolumeUp, VolumeDown };
             return all.All(k => k != Keys.None && k != ReservedKey)
                 && all.Distinct().Count() == all.Length;
         }
@@ -47,11 +52,41 @@ namespace Broadcaster
             var candidates = new[] { Keys.F10, Keys.F9, Keys.F8, Keys.F7, Keys.F6, Keys.C, Keys.P, Keys.F5 };
             return candidates.First(k => k != ReservedKey && !used.Contains(k));
         }
+
+        // Existing custom shortcuts always take priority over new volume defaults.
+        // During upgrade, choose another key if the old config already used Num +/-.
+        public static void EnsureVolumeKeys(KeyBindings bindings)
+        {
+            var used = new HashSet<Keys> { bindings.OpenMenu, bindings.Reload,
+                bindings.ToggleCursor, bindings.Screenshot, bindings.Clip };
+            if (bindings.VolumeUp == Keys.None || bindings.VolumeUp == ReservedKey ||
+                used.Contains(bindings.VolumeUp))
+            {
+                bindings.VolumeUp = FirstUnused(used, Keys.Add, Keys.Oemplus,
+                    Keys.PageUp, Keys.F8, Keys.F7, Keys.F6);
+            }
+            used.Add(bindings.VolumeUp);
+            if (bindings.VolumeDown == Keys.None || bindings.VolumeDown == ReservedKey ||
+                used.Contains(bindings.VolumeDown))
+            {
+                bindings.VolumeDown = FirstUnused(used, Keys.Subtract, Keys.OemMinus,
+                    Keys.PageDown, Keys.F7, Keys.F6, Keys.F5);
+            }
+        }
+
+        private static Keys FirstUnused(HashSet<Keys> used, params Keys[] preferred)
+        {
+            foreach (Keys key in preferred)
+                if (key != ReservedKey && !used.Contains(key)) return key;
+            for (int i = (int)Keys.F1; i <= (int)Keys.F24; i++)
+                if ((Keys)i != ReservedKey && !used.Contains((Keys)i)) return (Keys)i;
+            return Keys.None;
+        }
     }
 
     public class KeyBindingsForm : Form
     {
-        private enum BindingAction { OpenMenu, Reload, ToggleCursor, Screenshot, Clip }
+        private enum BindingAction { OpenMenu, Reload, ToggleCursor, Screenshot, Clip, VolumeUp, VolumeDown }
 
         private static readonly Keys[] ModifierOnlyKeys =
         {
@@ -66,7 +101,9 @@ namespace Broadcaster
             { BindingAction.Reload, "Relancer la capture" },
             { BindingAction.ToggleCursor, "Afficher / masquer le curseur" },
             { BindingAction.Screenshot, "Capture d'écran" },
-            { BindingAction.Clip, "Enregistrer un clip" }
+            { BindingAction.Clip, "Enregistrer un clip" },
+            { BindingAction.VolumeUp, "Augmenter le volume" },
+            { BindingAction.VolumeDown, "Baisser le volume" }
         };
 
         private readonly KeyBindings _working;
@@ -86,7 +123,7 @@ namespace Broadcaster
             StartPosition = FormStartPosition.CenterParent;
             MaximizeBox = false;
             MinimizeBox = false;
-            ClientSize = new Size(480, 316);
+            ClientSize = new Size(480, 412);
 
             int y = 20;
             foreach (BindingAction action in Enum.GetValues(typeof(BindingAction)))
@@ -103,9 +140,9 @@ namespace Broadcaster
                 Location = new Point(15, y + 25)
             };
 
-            var resetButton = new Button { Text = "Réinitialiser", Size = new Size(100, 28), Location = new Point(15, 275) };
-            var saveButton = new Button { Text = "Enregistrer", Size = new Size(90, 28), DialogResult = DialogResult.OK, Location = new Point(285, 275) };
-            var cancelButton = new Button { Text = "Annuler", Size = new Size(90, 28), DialogResult = DialogResult.Cancel, Location = new Point(380, 275) };
+            var resetButton = new Button { Text = "Réinitialiser", Size = new Size(100, 28), Location = new Point(15, 368) };
+            var saveButton = new Button { Text = "Enregistrer", Size = new Size(90, 28), DialogResult = DialogResult.OK, Location = new Point(285, 368) };
+            var cancelButton = new Button { Text = "Annuler", Size = new Size(90, 28), DialogResult = DialogResult.Cancel, Location = new Point(380, 368) };
 
             resetButton.Click += (s, e) => ResetToDefaults();
             saveButton.Click += (s, e) => Result = _working.Clone();
@@ -185,6 +222,8 @@ namespace Broadcaster
             _working.ToggleCursor = defaults.ToggleCursor;
             _working.Screenshot = defaults.Screenshot;
             _working.Clip = defaults.Clip;
+            _working.VolumeUp = defaults.VolumeUp;
+            _working.VolumeDown = defaults.VolumeDown;
             _capturing = null;
             _statusLabel.Text = "";
             RefreshLabels();
@@ -199,6 +238,8 @@ namespace Broadcaster
                 case BindingAction.ToggleCursor: return _working.ToggleCursor;
                 case BindingAction.Screenshot: return _working.Screenshot;
                 case BindingAction.Clip: return _working.Clip;
+                case BindingAction.VolumeUp: return _working.VolumeUp;
+                case BindingAction.VolumeDown: return _working.VolumeDown;
                 default: throw new ArgumentOutOfRangeException(nameof(action));
             }
         }
@@ -212,6 +253,8 @@ namespace Broadcaster
                 case BindingAction.ToggleCursor: _working.ToggleCursor = key; break;
                 case BindingAction.Screenshot: _working.Screenshot = key; break;
                 case BindingAction.Clip: _working.Clip = key; break;
+                case BindingAction.VolumeUp: _working.VolumeUp = key; break;
+                case BindingAction.VolumeDown: _working.VolumeDown = key; break;
                 default: throw new ArgumentOutOfRangeException(nameof(action));
             }
         }
@@ -235,6 +278,10 @@ namespace Broadcaster
                 case Keys.Return: return Localization.T("Entrée");
                 case Keys.Space: return Localization.T("Espace");
                 case Keys.Back: return Localization.T("Retour arrière");
+                case Keys.Add: return Localization.T("Pavé numérique +");
+                case Keys.Subtract: return Localization.T("Pavé numérique -");
+                case Keys.Oemplus: return "+ / =";
+                case Keys.OemMinus: return "- / _";
                 default:
                     string s = key.ToString();
                     if (s.Length == 2 && s[0] == 'D' && char.IsDigit(s[1])) return s.Substring(1); // D1 -> 1
