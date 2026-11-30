@@ -30,7 +30,13 @@ namespace Broadcaster
         public bool DebugLogFrameGeneration { get; set; } = false;
         public bool DebugLogDiscordPresence { get; set; } = false;
         // 0=disabled, 1=split Standard/LumaGuided, 2=amplified absolute RGB delta.
+        // Diagnostic IDs 0–10 are legacy; 11–510 encode signed post-process gain 1–500.
+        public const int PostGainMode = 11;
+        public const int MaxPostGain = 500;
+        public const int MaxVideoDiagnostic = PostGainMode + MaxPostGain - 1;
         public int DebugChromaView { get; set; } = 0;
+        public int DebugPostGain { get; set; } = 10;
+        public static int ClampPostGain(int value) => Math.Max(1, Math.Min(MaxPostGain, value));
         // Off / X2 / X3 / X4 / X5. Does not modify HDMI capture FPS.
         public string FrameInterpolation { get; set; } = "Off";
 
@@ -250,7 +256,9 @@ namespace Broadcaster
                 if (values.TryGetValue("DebugLogDiscordPresence", out var debugDiscord) && bool.TryParse(debugDiscord, out var discordLog))
                     config.DebugLogDiscordPresence = discordLog;
                 if (values.TryGetValue("DebugChromaView", out var chromaView) && int.TryParse(chromaView, out var view))
-                    config.DebugChromaView = Math.Max(0, Math.Min(2, view));
+                    config.DebugChromaView = Math.Max(0, Math.Min(MaxVideoDiagnostic, view));
+                if (values.TryGetValue("DebugPostGain", out var postGain) && int.TryParse(postGain, out var gain))
+                    config.DebugPostGain = ClampPostGain(gain);
                 if (values.TryGetValue("FrameInterpolation", out var interpolation))
                     config.FrameInterpolation = InterpolationFactor(interpolation) > 1 ? "X" + InterpolationFactor(interpolation) : "Off";
                 if (values.TryGetValue("DiscordEnabled", out var dpEnable) && bool.TryParse(dpEnable, out var dpOn)) config.DiscordPresence.Enabled = dpOn;
@@ -349,7 +357,8 @@ namespace Broadcaster
                     Put("DebugLogCaptureSession", DebugLogCaptureSession);
                     Put("DebugLogFrameGeneration", DebugLogFrameGeneration);
                     Put("DebugLogDiscordPresence", DebugLogDiscordPresence);
-                    Put("DebugChromaView", Math.Max(0, Math.Min(2, DebugChromaView)));
+                    Put("DebugChromaView", Math.Max(0, Math.Min(MaxVideoDiagnostic, DebugChromaView)));
+                    Put("DebugPostGain", ClampPostGain(DebugPostGain));
                     Put("FrameInterpolation", FrameInterpolation);
                     PutDiscord(values, DiscordPresence);
                     Put("DisplayDeviceName", DisplayDeviceName);

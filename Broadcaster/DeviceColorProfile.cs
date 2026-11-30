@@ -16,6 +16,41 @@ namespace Broadcaster
         public int Contrast { get; set; }
         public int Hue { get; set; }
         public int Saturation { get; set; }
+        // Per-control driver range fingerprint; absent in legacy profiles.
+        public Dictionary<string, string> HardwareColorRanges { get; set; } = new Dictionary<string, string>();
+        public bool HardwareColorsConfirmed { get; set; }
+
+        public int GetHardwareColor(VideoProcAmpProperty property)
+        {
+            switch (property) {
+                case VideoProcAmpProperty.Brightness: return Brightness;
+                case VideoProcAmpProperty.Contrast: return Contrast;
+                case VideoProcAmpProperty.Hue: return Hue;
+                case VideoProcAmpProperty.Saturation: return Saturation;
+                default: return 0;
+            }
+        }
+        public void SetHardwareColor(VideoProcAmpProperty property, int value, VideoProcAmpRange range)
+        {
+            switch (property) {
+                case VideoProcAmpProperty.Brightness: Brightness = value; break;
+                case VideoProcAmpProperty.Contrast: Contrast = value; break;
+                case VideoProcAmpProperty.Hue: Hue = value; break;
+                case VideoProcAmpProperty.Saturation: Saturation = value; break;
+            }
+            if (HardwareColorRanges == null) HardwareColorRanges = new Dictionary<string, string>();
+            HardwareColorRanges[property.ToString()] = range.Signature;
+        }
+        public int ResolveHardwareColor(VideoProcAmpProperty property, VideoProcAmpRange range)
+        {
+            int value = GetHardwareColor(property);
+            bool legacyZeros = !HardwareColorsConfirmed && Brightness == 0 && Contrast == 0 && Hue == 0 && Saturation == 0;
+            string previous;
+            bool changedRange = HardwareColorRanges != null && HardwareColorRanges.TryGetValue(property.ToString(), out previous) && previous != range.Signature;
+            if (IsDefault || legacyZeros || changedRange || value < range.Min || value > range.Max)
+                return range.SafeDefault;
+            return range.Snap(value);
+        }
 
         // Les traitements vidéo appartiennent au profil du périphérique et jamais au
         // profil "Par défaut". Une ancienne configuration JSON charge les valeurs neutres.
@@ -37,6 +72,9 @@ namespace Broadcaster
         // edge/contrast-adaptive sharpening pass after Catmull-Rom (RCAS-style,
         // not AMD's reference FidelityFX EASU/RCAS implementation).
         public string UpscalingFilter { get; set; } = "CatmullRom";
+        public int RestorationStrength { get; set; } = 0; // denoise, 0..100
+        public int DeblockStrength { get; set; } = 0;
+        public int DeringStrength { get; set; } = 0;
         public bool DebandEnabled { get; set; } = false;
         public int DebandStrength { get; set; } = 30; // 0..100, effet désactivé par défaut
         public string SourceFormat { get; set; } = "Auto"; // Auto / YUY2 / NV12 / MJPEG
@@ -56,12 +94,17 @@ namespace Broadcaster
             Contrast = Contrast,
             Hue = Hue,
             Saturation = Saturation,
+            HardwareColorsConfirmed = HardwareColorsConfirmed,
+            HardwareColorRanges = HardwareColorRanges == null ? new Dictionary<string, string>() : new Dictionary<string, string>(HardwareColorRanges),
             GpuEnhancementsEnabled = GpuEnhancementsEnabled,
             SharpenEnabled = SharpenEnabled,
             SharpenAmount = SharpenAmount,
             AntiAliasingMode = AntiAliasingMode,
             ChromaUpsamplingMode = ChromaUpsamplingMode,
             UpscalingFilter = UpscalingFilter,
+            RestorationStrength = RestorationStrength,
+            DeblockStrength = DeblockStrength,
+            DeringStrength = DeringStrength,
             DebandEnabled = DebandEnabled,
             DebandStrength = DebandStrength,
             SourceFormat = SourceFormat,
@@ -228,21 +271,22 @@ namespace Broadcaster
         }
 
         /// <summary>
-        /// Si "default.json" n'existe pas encore pour ce device : capture l'état matériel
-        /// ACTUEL et l'écrit comme profil "Par défaut", une seule fois, jamais réécrit
-        /// ensuite. Si le fichier existe déjà, on n'y touche surtout pas.
+        /// Crée le profil usine ou actualise ses contrôles matériels connus.
+        /// Les profils personnalisés et la sélection active restent indépendants.
         /// </summary>
         public static DeviceColorProfileSet EnsureFactoryProfileExists(string videoSymbolicLink, string friendlyName, ColorProfile currentHardwareValues)
         {
             string folder = DeviceFolder(videoSymbolicLink);
             string defaultPath = Path.Combine(folder, DefaultFileName);
 
-            if (!File.Exists(defaultPath))
+            var existing = ReadJson<ColorProfile>(defaultPath);
+            if (existing == null)
             {
                 var factory = currentHardwareValues.Clone("Par défaut");
                 factory.IsDefault = true;
                 SaveProfile(videoSymbolicLink, factory);
-                SetActiveProfile(videoSymbolicLink, factory.Name);
+                if (ReadJson<StateFile>(Path.Combine(folder, StateFileName)) == null)
+                    SetActiveProfile(videoSymbolicLink, factory.Name);
 
                 try
                 {
@@ -252,6 +296,29 @@ namespace Broadcaster
                 catch { /* purement informatif, non bloquant */ }
             }
 
+            else if (currentHardwareValues.HardwareColorRanges != null && currentHardwareValues.HardwareColorRanges.Count > 0)
+            {
+                // Refresh only known factory controls, never custom profiles.
+                bool changed = false;
+                if (existing.HardwareColorRanges == null) existing.HardwareColorRanges = new Dictionary<string, string>();
+                foreach (var entry in currentHardwareValues.HardwareColorRanges)
+                {
+                    if (!Enum.TryParse<VideoProcAmpProperty>(entry.Key, out var property)) continue;
+                    int value = currentHardwareValues.GetHardwareColor(property);
+                    if (!existing.HardwareColorRanges.TryGetValue(entry.Key, out var oldRange) || oldRange != entry.Value || existing.GetHardwareColor(property) != value)
+                    {
+                        switch (property) {
+                            case VideoProcAmpProperty.Brightness: existing.Brightness = value; break;
+                            case VideoProcAmpProperty.Contrast: existing.Contrast = value; break;
+                            case VideoProcAmpProperty.Hue: existing.Hue = value; break;
+                            case VideoProcAmpProperty.Saturation: existing.Saturation = value; break;
+                        }
+                        existing.HardwareColorRanges[entry.Key] = entry.Value;
+                        changed = true;
+                    }
+                }
+                if (changed) SaveProfile(videoSymbolicLink, existing);
+            }
             return Load(videoSymbolicLink);
         }
     }

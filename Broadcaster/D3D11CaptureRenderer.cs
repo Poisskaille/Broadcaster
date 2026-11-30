@@ -117,11 +117,31 @@ namespace Broadcaster
         // L'anti-aliasing ne modifie ni les FPS négociés ni le flux capturé.
         private readonly bool _gpuEnhancementsEnabled;
         private readonly string _antiAliasingMode;
-        private readonly int _chromaMode; // 0 standard, 1 bicubic, 2 adaptive, 3 luma-guided
+        private readonly int _chromaMode; // 0 standard, 1 bicubic, 2 adaptive, 3 luma-guided, 4 ultra, 5 repair
         private readonly int _chromaDebugView; // 0 normal, 1 split, 2 amplified difference
         private float _chromaOffsetX = 0.5f;
         private float _chromaOffsetY = 0.5f;
         private volatile bool _lastAdaptiveSharpenActive;
+        private Texture2D _restoreTexture;
+        private RenderTargetView _restoreRtv;
+        private ShaderResourceView _restoreSrv;
+        private PixelShader _restoreShader;
+        private readonly float _restorationAmount;
+        private readonly float _deblockAmount, _deringAmount;
+        private bool FullPipelineDiagnostic => _chromaDebugView >= 3;
+        private bool AmplifyPostProcess => _chromaDebugView >= AppConfig.PostGainMode;
+        private bool NeedsDiagnosticReference => AmplifyPostProcess || _chromaDebugView == 3 || _chromaDebugView == 4 || _chromaDebugView == 5 || _chromaDebugView == 9;
+        private int PostProcessGain => AmplifyPostProcess ? _chromaDebugView - AppConfig.PostGainMode + 1 : 1;
+        private Texture2D _gainReferenceTexture;
+        private RenderTargetView _gainReferenceRtv;
+        private ShaderResourceView _gainReferenceSrv;
+        private volatile string _lastRenderPath = "waiting for first frame";
+        private int _lastRenderPathKind = -1;
+        private Texture2D _comparisonTexture;
+        private RenderTargetView _comparisonRtv;
+        private ShaderResourceView _comparisonSrv;
+        private PixelShader _comparisonShader;
+        private bool UseRestoration => _restorationAmount > 0f || _debandAmount > 0f || _deblockAmount > 0f || _deringAmount > 0f;
         private readonly float _debandAmount; // 0..1, zéro = aucun traitement GPU supplémentaire
         // Trois surfaces d'upload évitent de réécrire une texture encore lue
         // par le GPU au moment d'une nouvelle image HDMI à 60 FPS.
@@ -131,7 +151,9 @@ namespace Broadcaster
         private VertexShader _vertexShader;
         private PixelShader _pixelShader;
         private SamplerState _sampler;
-        private D3DBuffer _paramsBuffer;
+        private D3DBuffer _paramsBuffer, _superParamsBuffer, _referenceParamsBuffer;
+        private ShaderConstants _cachedParams, _cachedSuperParams, _cachedReferenceParams;
+        private bool _paramsValid, _superParamsValid, _referenceParamsValid;
         private byte[] _frameBuffer;
         private int _sourceWidth, _sourceHeight, _inputMode;
         private int _surfaceWidth, _surfaceHeight;
@@ -140,6 +162,14 @@ namespace Broadcaster
         private double _displayPixelAspect = 1.0;
         private float _presentationX, _presentationY, _presentationWidth, _presentationHeight;
         private readonly bool _highQualityUpscale;
+        private readonly int _superScaleMode; // 1 Catmull 2x, 2 edge 4/3x, 3 edge 2x, 4 Lanczos2 2x
+        private int _superWidth, _superHeight;
+        private Texture2D _superTexture;
+        private RenderTargetView _superRtv;
+        private ShaderResourceView _superSrv;
+        private PixelShader _superReconstructShader, _superResolveShader;
+        private readonly bool _edgeDirectedUpscale;
+        private readonly int _reconstructionLevel; // 0=legacy, 1=Ultra, 2=Extreme
         private bool _lastUploadWasRepacked;
         private bool _flipRgbRows;
         private volatile int _measuredFpsTenths;
@@ -153,19 +183,24 @@ namespace Broadcaster
                 bool nv12 = _inputMode == 0 || _inputMode == 4;
                 string format = _inputMode == 0 ? "NV12" : _inputMode == 4 ? "P010" :
                     _inputMode == 1 ? "YUY2" : _inputMode == 3 ? "UYVY" : "RGB32";
-                string chroma = !nv12 ? "non applicable" : _chromaDebugView == 1 ? "A/B Standard / Guidé" :
+                string chroma = !nv12 ? (_inputMode == 1 || _inputMode == 3 ? (_chromaMode > 0 && _chromaMode < 5 ? "4:2:2 avancé" : "4:2:2 standard") : "non applicable") : _chromaDebugView == 1 ? "A/B Standard / Guidé" :
                     _chromaDebugView == 2 ? "différences amplifiées ×8" :
-                    _chromaMode == 3 ? "guidé par la luminance" : _chromaMode == 2 ? "adaptatif" :
+                    _chromaMode == 5 ? "Repair — chroma guidée sans extrapolation" : _chromaMode == 4 ? "Ultra 5x5 guidé" : _chromaMode == 3 ? "guidé par la luminance" : _chromaMode == 2 ? "adaptatif" :
                     _chromaMode == 1 ? "bicubique" : "standard";
-                bool upscale = _surfaceWidth > _sourceWidth * 1.01 || _surfaceHeight > _sourceHeight * 1.01;
+                bool upscale = _presentationWidth > _sourceWidth * 1.01 || _presentationHeight > _sourceHeight * 1.01;
                 return "DX11 " + format + " " + _sourceWidth + "×" + _sourceHeight +
                     " → " + _surfaceWidth + "×" + _surfaceHeight +
                     " | chroma: " + chroma +
+                    " | " + (_matrix == 0 ? "BT.709" : "BT.601") + "/" + (_range == 1 ? "Full" : "Limited") +
                     " | site: " + _chromaOffsetX.ToString("0.0") + "/" + _chromaOffsetY.ToString("0.0") +
-                    " | AA: " + _antiAliasingMode +
-                    " | upscale: " + (upscale ? (_highQualityUpscale ? "Catmull-Rom" : "bilinéaire") : "inactif (taille native)") +
+                    " | profil: " + _profile.Name + " | GPU: " + (_gpuEnhancementsEnabled ? "ON" : "OFF") +
+                    " | chemin soumis: " + _lastRenderPath +
+                    " | diagnostic: " + (FullPipelineDiagnostic ? (_chromaDebugView == 3 ? "A/B complet" : _chromaDebugView == 4 ? "différence complète x8" : _chromaDebugView == 5 ? "A/B zoom x2" : _chromaDebugView == 6 ? "ROUGE FORCÉ" : _chromaDebugView == 7 ? "NÉGATIF" : _chromaDebugView == 8 ? "FLOU FORT" : _chromaDebugView == 9 ? "différence x32" : AmplifyPostProcess ? "AMPLIFICATION x" + PostProcessGain : "NIVEAUX DE GRIS") : "normal/chroma") +
+                    " | bruit: " + (_restorationAmount * 100).ToString("0") + "% | blocs: " + (_deblockAmount*100).ToString("0") + "% | halos: " + (_deringAmount*100).ToString("0") + "% | deband: " + (_debandAmount * 100).ToString("0") + "% | AA: " + _antiAliasingMode +
+                    " | redim: " + (_superScaleMode > 0 ? "Super resolution " + _superWidth + "x" + _superHeight : _reconstructionLevel > 0 ? (_reconstructionLevel == 2 ? "Extreme (actif même en natif)" : "Ultra (actif même en natif)") : _presentationWidth < _sourceWidth*0.99 || _presentationHeight < _sourceHeight*0.99 ? (_highQualityUpscale ? "aire 4 taps" : "bilinéaire") : upscale ? (_highQualityUpscale ? (_edgeDirectedUpscale ? "contours adaptatifs" : "Catmull-Rom 9 taps") : "bilinéaire") : "inactif (taille native)") +
                     " | netteté adaptative: " + (_lastAdaptiveSharpenActive ? "active" : "inactive") +
-                    " | interp: ×" + _interpolationFactor;
+                    " | sharpen: " + (_gpuEnhancementsEnabled && _profile.SharpenEnabled ? _profile.SharpenAmount : 0) +
+                    " | interp: ×" + _interpolationFactor + " | traitement CPU/Present: " + _lastPipelineMs.ToString("0.0") + " ms";
             }
         }
         // Comptage au point de réception Media Foundation, AVANT conversion GPU/Present.
@@ -187,7 +222,9 @@ namespace Broadcaster
                 float4 Dimensions; // source width,height, destination width,height
                 float4 Settings;   // sharpen, input mode, matrix (709/601), range (limited/full)
                 float4 PostOptions; // chroma reconstruction mode, debanding strength, upscale, adaptive sharp
-                float4 ChromaCoordinates; // horizontal offset, vertical offset, diagnostic view, reserved
+                float4 ChromaCoordinates; // horizontal offset, vertical offset, chroma-only diagnostic, denoise strength
+                float4 RestorationOptions; // deblock, dering, full pipeline diagnostic, reconstruction level
+                float4 Presentation; // x, y, image viewport width, height
             };
             struct VertexOut { float4 position : SV_Position; float2 uv : TEXCOORD0; };
             VertexOut VS(uint id : SV_VertexID)
@@ -201,6 +238,7 @@ namespace Broadcaster
             float3 DecodeYuv(float3 yuv)
             {
                 bool tenBit = Settings.y > 3.5; // P010 stores 10 significant bits left-aligned
+                if (tenBit) yuv *= 65535.0/65472.0;
                 float neutral = tenBit ? (512.0/1023.0) : (128.0/255.0);
                 float y = yuv.x, u = yuv.y - neutral, v = yuv.z - neutral;
                 if (Settings.w < 0.5) // vidéo limitée
@@ -308,7 +346,8 @@ namespace Broadcaster
                     ChromaBlockLuma(baseC + int2(1,0), size),
                     ChromaBlockLuma(baseC + int2(0,1), size),
                     ChromaBlockLuma(baseC + int2(1,1), size));
-                float4 guidedWeights = bilinearWeights / (1.0 + 26.0 * abs(blockLuma - yCenter));
+                float4 distance = abs(blockLuma - yCenter);
+                float4 guidedWeights = bilinearWeights / (1.0 + 420.0 * distance * distance + 18.0 * distance);
                 float weightSum = max(guidedWeights.x + guidedWeights.y +
                                       guidedWeights.z + guidedWeights.w, 0.00001);
                 float2 guided = (c00*guidedWeights.x + c10*guidedWeights.y +
@@ -319,9 +358,83 @@ namespace Broadcaster
                 float2 minimum = min(min(c00,c10),min(c01,c11));
                 float2 maximum = max(max(c00,c10),max(c01,c11));
                 float chromaContrast = max(maximum.x-minimum.x,maximum.y-minimum.y);
-                float blend = 0.78 * saturate((lumaSpread-0.017)*9.0) *
-                                     saturate((chromaContrast-0.010)*15.0);
-                return clamp(lerp(standard, guided, blend), minimum, maximum);
+                float blend = saturate((lumaSpread-0.004)*28.0) *
+                                     saturate((chromaContrast-0.002)*42.0);
+                float meanY = dot(blockLuma,float4(0.25,0.25,0.25,0.25));
+                float4 dy = blockLuma-meanY;
+                float variance = dot(dy,dy);
+                float2 meanUV = (c00+c10+c01+c11)*0.25;
+                float2 covariance = dy.x*(c00-meanUV)+dy.y*(c10-meanUV)+dy.z*(c01-meanUV)+dy.w*(c11-meanUV);
+                float2 slope = clamp(covariance/max(variance,0.0004),-2.0,2.0);
+                float predictedY = dot(blockLuma,bilinearWeights);
+                float2 regression = clamp(standard+slope*(yCenter-predictedY),minimum,maximum);
+                float confidence = saturate((variance-0.001)*35.0) * saturate((chromaContrast-0.005)*25.0);
+                float2 reconstructed = lerp(guided,regression,0.55*confidence);
+                return clamp(lerp(standard,reconstructed,blend),minimum,maximum);
+            }
+            // Four neighbouring UV samples, positive weights only. Avoid the
+            // regression extrapolation used by Ultra: poor capture edges must not
+            // create invented saturated colours. Keep a little bilinear support
+            // where the luma/chroma correlation is uncertain.
+            float2 RepairNv12Chroma(int2 p, int2 size, float yCenter)
+            {
+                float2 pos = ChromaPosition(p);
+                int2 q = int2(floor(pos));
+                float2 f = frac(pos);
+                float2 a = Nv12Chroma(q,size);
+                float2 b = Nv12Chroma(q+int2(1,0),size);
+                float2 c = Nv12Chroma(q+int2(0,1),size);
+                float2 d = Nv12Chroma(q+int2(1,1),size);
+                float4 w = float4((1-f.x)*(1-f.y),f.x*(1-f.y),(1-f.x)*f.y,f.x*f.y);
+                float2 standard = a*w.x+b*w.y+c*w.z+d*w.w;
+                float2 lo = min(min(a,b),min(c,d));
+                float2 hi = max(max(a,b),max(c,d));
+                float uvSpread = max(hi.x-lo.x,hi.y-lo.y);
+                // The original confidence is exactly zero below this threshold.
+                // No Y-block reads or regression weights are needed in flat chroma.
+                [branch] if (uvSpread <= 0.008) return clamp(standard,lo,hi);
+                float4 ly = float4(ChromaBlockLuma(q,size),ChromaBlockLuma(q+int2(1,0),size),
+                    ChromaBlockLuma(q+int2(0,1),size),ChromaBlockLuma(q+int2(1,1),size));
+                float spread = max(max(ly.x,ly.y),max(ly.z,ly.w))-min(min(ly.x,ly.y),min(ly.z,ly.w));
+                [branch] if (spread <= 0.018) return clamp(standard,lo,hi);
+                float4 delta = abs(ly-yCenter);
+                float4 guided = w/(1.0+180.0*delta*delta+8.0*delta);
+                float2 candidate = (a*guided.x+b*guided.y+c*guided.z+d*guided.w)/max(dot(guided,float4(1,1,1,1)),0.00001);
+                float confidence = smoothstep(0.018,0.12,spread)*smoothstep(0.008,0.07,uvSpread);
+                return clamp(lerp(standard,candidate,0.85*confidence),lo,hi);
+            }
+            float2 UltraNv12Chroma(int2 p, int2 size, float yCenter)
+            {
+                float2 pos = ChromaPosition(p);
+                int2 baseC = int2(floor(pos + 0.5));
+                float2 sumUV = 0, sumYUV = 0;
+                float sumW = 0, sumY = 0, sumYY = 0;
+                float2 lo = float2(1,1), hi = float2(0,0);
+                [loop] for (int j=-2; j<=2; ++j)
+                {
+                    [loop] for (int i=-2; i<=2; ++i)
+                    {
+                        int2 q = clamp(baseC+int2(i,j),int2(0,0),size/2-1);
+                        float2 uv = Nv12Chroma(q,size);
+                        float y = ChromaBlockLuma(q,size);
+                        float2 d = float2(q)-pos;
+                        float spatial = exp2(-0.95*dot(d,d));
+                        float dy = y-yCenter;
+                        float w = spatial/(1.0+180.0*dy*dy);
+                        sumW += w; sumY += y*w; sumYY += y*y*w;
+                        sumUV += uv*w; sumYUV += y*uv*w;
+                        if (abs(i)<=1 && abs(j)<=1) { lo=min(lo,uv); hi=max(hi,uv); }
+                    }
+                }
+                float invW = 1.0/max(sumW,0.00001);
+                float meanY = sumY*invW;
+                float2 meanUV = sumUV*invW;
+                float variance = max(0.0,sumYY*invW-meanY*meanY);
+                float2 slope = clamp((sumYUV*invW-meanY*meanUV)/max(variance,0.0003),-2.5,2.5);
+                float2 predicted = meanUV + slope*(yCenter-meanY);
+                float confidence = smoothstep(0.0003,0.006,variance);
+                float2 guided = LumaGuidedNv12Chroma(p,size,yCenter);
+                return clamp(lerp(guided,predicted,0.9*confidence),lo,hi);
             }
             float2 PackedChroma(int x, int y, int pairCount)
             {
@@ -349,7 +462,7 @@ namespace Broadcaster
                 }
                 return cubicC;
             }
-            float3 Pixel(int2 coordinate)
+            float3 Pixel(int2 coordinate, bool baselineOnly)
             {
                 int2 size = int2(Dimensions.xy);
                 int2 p = clamp(coordinate, int2(0,0), size-1);
@@ -358,8 +471,18 @@ namespace Broadcaster
                     float y = Frame.Load(int3(p,0)).r;
                     // Fast path: avoid computing the standard 2x2 neighbourhood
                     // when the user selected an advanced mode outside diagnostics.
-                    if (ChromaCoordinates.z < 0.5)
+                    if (!baselineOnly && ChromaCoordinates.z < 0.5)
                     {
+                        if (PostOptions.x > 4.5)
+                        {
+                            float2 repaired = RepairNv12Chroma(p,size,y);
+                            return DecodeYuv(float3(y,repaired.x,repaired.y));
+                        }
+                        if (PostOptions.x > 3.5)
+                        {
+                            float2 ultra = UltraNv12Chroma(p,size,y);
+                            return DecodeYuv(float3(y,ultra.x,ultra.y));
+                        }
                         if (PostOptions.x > 2.5)
                         {
                             float2 guided = LumaGuidedNv12Chroma(p, size, y);
@@ -382,14 +505,14 @@ namespace Broadcaster
 
                     // Diagnostic: exact same decoded source, left=standard,
                     // right=luma guided. Difference view = |RGB(new)-RGB(old)| ×8.
-                    if (ChromaCoordinates.z > 1.5)
+                    if (!baselineOnly && ChromaCoordinates.z > 1.5)
                     {
                         float2 uvGuided = LumaGuidedNv12Chroma(p, size, y);
                         return saturate(8.0 * abs(
                             DecodeYuv(float3(y, uvGuided.x, uvGuided.y)) -
                             DecodeYuv(float3(y, uvStandard.x, uvStandard.y))));
                     }
-                    if (ChromaCoordinates.z > 0.5)
+                    if (!baselineOnly && ChromaCoordinates.z > 0.5)
                     {
                         if (p.x < size.x/2)
                             return DecodeYuv(float3(y, uvStandard.x, uvStandard.y));
@@ -401,7 +524,7 @@ namespace Broadcaster
                 if (Settings.y < 1.5) // YUY2: Y0 U Y1 V
                 {
                     float4 pair = Frame.Load(int3(p.x/2,p.y,0));
-                    float2 chroma = PostOptions.x > 0.5 ? AdvancedPackedChroma(p,size) : pair.ga;
+                    float2 chroma = !baselineOnly && PostOptions.x > 0.5 && PostOptions.x < 4.5 ? AdvancedPackedChroma(p,size) : pair.ga;
                     return DecodeYuv(float3((p.x & 1) == 0 ? pair.r : pair.b, chroma.x, chroma.y));
                 }
                 if (Settings.y < 2.5) // RGB32/BGRA déjà décodé par MF
@@ -409,36 +532,194 @@ namespace Broadcaster
                 if (Settings.y < 3.5) // UYVY: U Y0 V Y1
                 {
                     float4 pair = Frame.Load(int3(p.x/2,p.y,0));
-                    float2 chroma = PostOptions.x > 0.5 ? AdvancedPackedChroma(p,size) : pair.rb;
+                    float2 chroma = !baselineOnly && PostOptions.x > 0.5 && PostOptions.x < 4.5 ? AdvancedPackedChroma(p,size) : pair.rb;
                     return DecodeYuv(float3((p.x & 1) == 0 ? pair.g : pair.a, chroma.x, chroma.y));
                 }
                 return float3(0,0,0);
             }
-            // Debanding belongs at SOURCE resolution, before FXAA/SMAA and
-            // scaling; post-upscale debanding can mix mismatched texel footprints.
-            // Optional: only active when the user explicitly enables debanding.
-            float3 DebandNative(int2 p, float3 c)
-            {
-                float3 l = Pixel(p + int2(-2, 0));
-                float3 r = Pixel(p + int2( 2, 0));
-                float3 t = Pixel(p + int2( 0,-2));
-                float3 b = Pixel(p + int2( 0, 2));
-                float3 d = max(max(abs(c-l), abs(c-r)), max(abs(c-t), abs(c-b)));
-                float edge = max(max(d.r,d.g),d.b);
-                float threshold = lerp(3.0/255.0,14.0/255.0,PostOptions.y);
-                float flatWeight = saturate((threshold-edge)/max(threshold*0.65,0.00001));
-                c = lerp(c,(c*2+l+r+t+b)/6.0,flatWeight*PostOptions.y*0.80);
-                float noise = frac(52.9829189*frac(dot(float2(p),float2(0.06711056,0.00583715))));
-                c += (noise-0.5)*(0.85/255.0)*PostOptions.y;
-                return saturate(c);
-            }
             float4 ConvertPS(VertexOut input) : SV_Target
             {
                 int2 p = clamp(int2(input.uv * Dimensions.xy), int2(0,0), int2(Dimensions.xy)-1);
-                float3 c = Pixel(p);
+                return float4(Pixel(p,false), 1);
+            }
+            float3 RestoreRead(int2 p)
+            {
+                return Converted.Load(int3(clamp(p,int2(0,0),int2(Dimensions.xy)-1),0)).rgb;
+            }
+            float RestoreDistance(float3 a, float3 b)
+            {
+                float3 d = abs(a-b);
+                return max(d.r,max(d.g,d.b));
+            }
+            // Detect step discontinuities between locally smooth regions. No fixed codec grid:
+            // a low-cost capture device may scale or re-compress before delivering NV12.
+            float3 BlockCorrection(float3 p2, float3 p1, float3 q1, float3 q2, float strength)
+            {
+                float jump = RestoreDistance(p1,q1);
+                float side = max(RestoreDistance(p2,p1),RestoreDistance(q1,q2));
+                float limit = lerp(0.035,0.18,strength);
+                float flat = 1.0-smoothstep(0.012,0.055,side);
+                float stepMask = smoothstep(0.008,0.024,jump) * (1.0-smoothstep(limit*0.65,limit,jump));
+                float contrastMask = saturate((jump-side*1.6)*32.0);
+                return (q1-p1)*(0.42*strength*flat*stepMask*contrastMask);
+            }
+            // Work in Y' and signed colour residuals. Changing a residual does
+            // not intentionally change luminance; final gamut clipping may do so.
+            float RepairBlock(float p2, float p1, float q1, float q2, float strength)
+            {
+                float jump=abs(p1-q1), side=max(abs(p2-p1),abs(q1-q2));
+                float limit=lerp(0.035,0.14,strength);
+                float mask=(1-smoothstep(0.012,0.055,side))*smoothstep(0.008,0.024,jump)*
+                    (1-smoothstep(limit*0.65,limit,jump))*saturate((jump-side*1.6)*32.0);
+                return (q1-p1)*0.42*strength*mask;
+            }
+            float RepairY(float3 rgb) { return dot(rgb, Settings.z < 0.5 ? float3(0.2126,0.7152,0.0722) : float3(0.299,0.587,0.114)); }
+            float3 RepairResidual(float3 rgb) { return rgb-RepairY(rgb); }
+            float RepairWeight(float dy, float dc, float yLimit, float cLimit)
+            {
+                float a = saturate(1.0-dy/yLimit);
+                float b = saturate(1.0-dc/cLimit);
+                return a*a*b*b;
+            }
+            float3 RepairSignal(int2 p)
+            {
+                float3 original = RestoreRead(p);
+                float3 l=RestoreRead(p+int2(-1,0)), r=RestoreRead(p+int2(1,0));
+                float3 t=RestoreRead(p+int2(0,-1)), b=RestoreRead(p+int2(0,1));
+                float y=RepairY(original), yl=RepairY(l), yr=RepairY(r), yt=RepairY(t), yb=RepairY(b);
+                float baseY=y;
+                float3 uv=original-baseY;
+                float noise=ChromaCoordinates.w, block=RestorationOptions.x, halo=RestorationOptions.y;
+                float deband=PostOptions.y;
+                float localRange=max(max(abs(yl-y),abs(yr-y)),max(abs(yt-y),abs(yb-y)));
+                // Weak discontinuities between locally smooth sides: apply a
+                // small bounded correction. Strong text edges remain untouched.
+                if (block>0.001 || halo>0.001 || deband>0.001)
+                {
+                    float yl2=RepairY(RestoreRead(p+int2(-2,0))), yr2=RepairY(RestoreRead(p+int2(2,0)));
+                    float yt2=RepairY(RestoreRead(p+int2(0,-2))), yb2=RepairY(RestoreRead(p+int2(0,2)));
+                    if (block>0.001)
+                    {
+                        float correction=0;
+                        correction-=RepairBlock(yl2,yl,y,yr,block);
+                        correction-=RepairBlock(yr2,yr,y,yl,block);
+                        correction-=RepairBlock(yt2,yt,y,yb,block);
+                        correction-=RepairBlock(yb2,yb,y,yt,block);
+                        y+=clamp(correction,-0.025*block,0.025*block);
+                    }
+                    if (halo>0.001)
+                    {
+                        float bx=clamp(y,min(yl,yr),max(yl,yr));
+                        float by=clamp(y,min(yt,yb),max(yt,yb));
+                        float wx=(1-smoothstep(0.025,0.10,abs(bx-y)))*(1-smoothstep(0.035,0.15,abs(yl2-yr2)));
+                        float wy=(1-smoothstep(0.025,0.10,abs(by-y)))*(1-smoothstep(0.035,0.15,abs(yt2-yb2)));
+                        y+=clamp(0.5*halo*((bx-y)*wx+(by-y)*wy),-0.035*halo,0.035*halo);
+                    }
+                    if (deband>0.001)
+                    {
+                        float flat=1-smoothstep(0.008,0.055,localRange);
+                        float mean=(baseY*2+yl2+yr2+yt2+yb2)/6.0;
+                        y=lerp(y,mean,0.6*deband*flat);
+                    }
+                }
+                if (noise>0.001)
+                {
+                    // Bilateral 3x3 on the immutable decoded texture. Luma has
+                    // a tighter threshold; chroma gets stronger cleanup but
+                    // cannot cross an obvious colour or luma boundary.
+                    float sumY=0, sumYW=0;
+                    float3 sumC=0; float sumCW=0;
+                    [unroll] for(int j=-1;j<=1;j++)
+                    {
+                        [unroll] for(int i=-1;i<=1;i++)
+                        {
+                            if (i!=0 || j!=0)
+                            {
+                                float3 v = i==0 ? (j<0 ? t : b) : j==0 ? (i<0 ? l : r) : RestoreRead(p+int2(i,j));
+                                float vy=RepairY(v); float3 vc=v-vy;
+                                float dy=abs(vy-baseY), dc=RestoreDistance(vc,uv);
+                                float spatial=(i!=0 && j!=0)?0.65:1.0;
+                                float yw=spatial*RepairWeight(dy,dc,lerp(0.028,0.09,noise),0.11);
+                                float cw=spatial*RepairWeight(dy,dc,0.075,lerp(0.06,0.20,noise));
+                                sumY+=vy*yw; sumYW+=yw; sumC+=vc*cw; sumCW+=cw;
+                            }
+                        }
+                    }
+                    float flat=1.0-0.8*smoothstep(0.045,0.20,localRange);
+                    float targetY=(baseY*2.0+sumY)/(2.0+sumYW);
+                    float3 targetC=(uv+sumC)/(1.0+sumCW);
+                    y+=noise*0.60*flat*clamp(targetY-baseY,-0.035,0.035);
+                    uv=lerp(uv,targetC,noise*0.90);
+                }
+                return saturate(y+uv);
+            }
+            float4 RestorePS(VertexOut input) : SV_Target
+            {
+                int2 p = clamp(int2(input.uv*Dimensions.xy),int2(0,0),int2(Dimensions.xy)-1);
+                if (PostOptions.x > 4.5) return float4(RepairSignal(p),1);
+                float3 original = RestoreRead(p);
+                float3 c = original;
+                float3 l = RestoreRead(p+int2(-1,0)), r = RestoreRead(p+int2(1,0));
+                float3 t = RestoreRead(p+int2(0,-1)), b = RestoreRead(p+int2(0,1));
+                float deblock = RestorationOptions.x, dering = RestorationOptions.y;
+                float amount = ChromaCoordinates.w;
+                if (deblock > 0.001 || PostOptions.y > 0.001 || dering > 0.001)
+                {
+                    float3 l2 = RestoreRead(p+int2(-2,0)), r2 = RestoreRead(p+int2(2,0));
+                    float3 t2 = RestoreRead(p+int2(0,-2)), b2 = RestoreRead(p+int2(0,2));
+                    if (deblock > 0.001)
+                    {
+                        c += BlockCorrection(l2,l,original,r,deblock)*-1.0;
+                        c += BlockCorrection(r2,r,original,l,deblock)*-1.0;
+                        c += BlockCorrection(t2,t,original,b,deblock)*-1.0;
+                        c += BlockCorrection(b2,b,original,t,deblock)*-1.0;
+                    }
+                    if (dering > 0.001)
+                    {
+                        // Bound a weak excursion between opposing neighbours. Protect
+                        // large isolated highlights and real black/white detail.
+                        float3 bx = clamp(c,min(l,r),max(l,r));
+                        float3 by = clamp(c,min(t,b),max(t,b));
+                        float dx = RestoreDistance(c,bx), dy = RestoreDistance(c,by);
+                        float tx = (1.0-smoothstep(0.025,0.11,dx)) * (1.0-smoothstep(0.045,0.20,RestoreDistance(l2,r2)));
+                        float ty = (1.0-smoothstep(0.025,0.11,dy)) * (1.0-smoothstep(0.045,0.20,RestoreDistance(t2,b2)));
+                        c += ((bx-c)*tx + (by-c)*ty)*0.45*dering;
+                    }
+                    if (PostOptions.y > 0.001)
+                    {
+                        float edge = max(max(RestoreDistance(original,l2),RestoreDistance(original,r2)),max(RestoreDistance(original,t2),RestoreDistance(original,b2)));
+                        float threshold = lerp(4.0/255.0,28.0/255.0,PostOptions.y);
+                        float flatWeight = 1.0-smoothstep(threshold*0.4,threshold,edge);
+                        c = lerp(c,(original*2+l2+r2+t2+b2)/6.0,flatWeight*PostOptions.y);
+                    }
+                }
+                if (amount > 0.001)
+                {
+                    // Bilateral 3x3 with a range threshold scaled by the slider.
+                    // Diagonal samples help suppress checkerboard noise, not just cross-shaped noise.
+                    float threshold = lerp(0.035,0.20,amount);
+                    float4 axialW = saturate(1.0-float4(RestoreDistance(original,l),RestoreDistance(original,r),RestoreDistance(original,t),RestoreDistance(original,b))/threshold);
+                    axialW *= axialW;
+                    float3 sum = c*2.0+l*axialW.x+r*axialW.y+t*axialW.z+b*axialW.w;
+                    float weight = 2.0+dot(axialW,float4(1,1,1,1));
+                    [unroll] for (int j=-1;j<=1;j+=2)
+                    {
+                        [unroll] for (int i=-1;i<=1;i+=2)
+                        {
+                            float3 v = RestoreRead(p+int2(i,j));
+                            float w = saturate(1.0-RestoreDistance(original,v)/threshold);
+                            w = w*w*0.65;
+                            sum += v*w; weight += w;
+                        }
+                    }
+                    c = lerp(c,sum/weight,amount);
+                }
                 if (PostOptions.y > 0.001)
-                    c = DebandNative(p, c);
-                return float4(c, 1);
+                {
+                    float noise = frac(52.9829189*frac(dot(float2(p),float2(0.06711056,0.00583715))));
+                    c += (noise-0.5)*(1.0/255.0)*PostOptions.y;
+                }
+                return float4(saturate(c),1);
             }
             // Detail-preserving Catmull-Rom upscale. Use only when the image is
             // enlarged and the optional quality filter is enabled; clamp negative
@@ -450,13 +731,17 @@ namespace Broadcaster
                 float2 t = frac(position);
                 float4 wx = CubicWeights(t.x);
                 float4 wy = CubicWeights(t.y);
+                float gx = wx.y+wx.z, gy = wy.y+wy.z;
+                float3 ox = float3(-1,wx.z/max(gx,0.00001),2);
+                float3 oy = float3(-1,wy.z/max(gy,0.00001),2);
+                float3 sx = float3(wx.x,gx,wx.w), sy = float3(wy.x,gy,wy.w);
                 float3 sum = float3(0,0,0);
-                [unroll] for (int j = 0; j < 4; ++j)
+                [unroll] for (int j = 0; j < 3; ++j)
                 {
-                    [unroll] for (int i = 0; i < 4; ++i)
+                    [unroll] for (int i = 0; i < 3; ++i)
                     {
-                        float2 sampleUv = (cell + float2(i-1, j-1) + 0.5) / Dimensions.xy;
-                        sum += Converted.SampleLevel(LinearSample, sampleUv, 0).rgb * wx[i] * wy[j];
+                        float2 sampleUv = (cell + float2(ox[i],oy[j]) + 0.5) / Dimensions.xy;
+                        sum += Converted.SampleLevel(LinearSample, sampleUv, 0).rgb * sx[i] * sy[j];
                     }
                 }
                 float3 a = Converted.SampleLevel(LinearSample, (cell + float2(0.5,0.5)) / Dimensions.xy, 0).rgb;
@@ -465,28 +750,285 @@ namespace Broadcaster
                 float3 d = Converted.SampleLevel(LinearSample, (cell + float2(1.5,1.5)) / Dimensions.xy, 0).rgb;
                 return clamp(sum, min(min(a,b),min(c,d)), max(max(a,b),max(c,d)));
             }
+            float3 EdgeDirectedScale(float2 uv)
+            {
+                float2 pos = uv*Dimensions.xy-0.5;
+                float2 cell = floor(pos), f = frac(pos);
+                float3 a = Converted.SampleLevel(LinearSample,(cell+float2(0.5,0.5))/Dimensions.xy,0).rgb;
+                float3 b = Converted.SampleLevel(LinearSample,(cell+float2(1.5,0.5))/Dimensions.xy,0).rgb;
+                float3 c = Converted.SampleLevel(LinearSample,(cell+float2(0.5,1.5))/Dimensions.xy,0).rgb;
+                float3 d = Converted.SampleLevel(LinearSample,(cell+float2(1.5,1.5))/Dimensions.xy,0).rgb;
+                float ad = RestoreDistance(a,d), bc = RestoreDistance(b,c);
+                float3 alongAD = f.x>f.y ? a+(b-a)*f.x+(d-b)*f.y : a+(c-a)*f.y+(d-c)*f.x;
+                float3 alongBC = f.x+f.y<1.0 ? a+(b-a)*f.x+(c-a)*f.y : d+(c-d)*(1.0-f.x)+(b-d)*(1.0-f.y);
+                float edge = max(ad,bc);
+                float confidence = smoothstep(0.035,0.22,edge)*smoothstep(0.015,0.18,abs(ad-bc));
+                return lerp(UpscaleCatmullRom(uv), ad<bc ? alongAD : alongBC,confidence*0.85);
+            }
+            float3 AreaDownscale(float2 uv)
+            {
+                // Four bilinear taps approximate an area footprint; never blur
+                // the axis that is not actually being reduced.
+                float2 ratio = Dimensions.xy / max(Presentation.zw,float2(1,1));
+                float2 offset = min(max(ratio-1.0,0.0),4.0)*0.25/Dimensions.xy;
+                return (Converted.SampleLevel(LinearSample,uv+float2(-offset.x,-offset.y),0).rgb+
+                        Converted.SampleLevel(LinearSample,uv+float2( offset.x,-offset.y),0).rgb+
+                        Converted.SampleLevel(LinearSample,uv+float2(-offset.x, offset.y),0).rgb+
+                        Converted.SampleLevel(LinearSample,uv+float2( offset.x, offset.y),0).rgb)*0.25;
+            }
+            float3 ReconSample(float2 uv)
+            {
+                return Converted.SampleLevel(LinearSample,uv,0).rgb;
+            }
+            float ReconLuma(float3 c) { return dot(c,float3(0.2126,0.7152,0.0722)); }
+            float2 ReconGradient(float2 uv,float2 px)
+            {
+                return float2(ReconLuma(ReconSample(uv+float2(px.x,0)))-ReconLuma(ReconSample(uv-float2(px.x,0))),
+                              ReconLuma(ReconSample(uv+float2(0,px.y)))-ReconLuma(ReconSample(uv-float2(0,px.y))));
+            }
+            float3 ReconstructUltra(float2 uv)
+            {
+                float2 px = 1.0/Dimensions.xy;
+                float extreme = step(1.5,RestorationOptions.w);
+                float3 baseRgb = UpscaleCatmullRom(uv);
+                // A local structure tensor stabilizes edge orientation over several pixels.
+                float2 g = ReconGradient(uv,px);
+                float3 tensor = float3(g.x*g.x,g.x*g.y,g.y*g.y)*2.0;
+                [unroll] for (int j=-1;j<=1;j+=2)
+                {
+                    [unroll] for (int i=-1;i<=1;i+=2)
+                    {
+                        float2 h = ReconGradient(uv+float2(i,j)*px,px);
+                        tensor += float3(h.x*h.x,h.x*h.y,h.y*h.y);
+                    }
+                }
+                float trace = tensor.x+tensor.z;
+                float coherence = length(float2(tensor.x-tensor.z,2.0*tensor.y))/max(trace,0.00001);
+                float angle = 0.5*atan2(2.0*tensor.y,tensor.x-tensor.z+0.000001);
+                float2 normal = float2(cos(angle),sin(angle));
+                float2 tangent = float2(-normal.y,normal.x);
+                float diagonal = abs(2.0*normal.x*normal.y);
+                float edge = smoothstep(0.002,0.075,trace)*smoothstep(0.20,0.80,coherence);
+                // Reconstruct edge coverage with a long tangent footprint and a narrow
+                // normal footprint. Straight horizontal/vertical UI strokes are protected.
+                float3 acc = 0; float total = 0;
+                [loop] for (int k=-3;k<=3;++k)
+                {
+                    [unroll] for (int n=-1;n<=1;++n)
+                    {
+                        float2 offset = tangent*(k*lerp(0.72,1.05,extreme)) + normal*(n*lerp(0.30,0.48,extreme));
+                        float w = exp2(-0.28*k*k-1.6*n*n);
+                        acc += ReconSample(uv+offset*px)*w; total+=w;
+                    }
+                }
+                float3 reconstructed = acc/max(total,0.001);
+                float blend = edge*lerp(0.15,lerp(0.90,1.0,extreme),smoothstep(0.12,0.85,diagonal));
+                float3 c = lerp(baseRgb,reconstructed,blend);
+                // Area sampling when reducing the source, to avoid excessive aliasing.
+                float2 ratio = Dimensions.xy/max(Presentation.zw,float2(1,1));
+                float reduce = saturate((max(ratio.x,ratio.y)-1.0)*0.8);
+                c = lerp(c,AreaDownscale(uv),reduce);
+                // Multiscale luminance contrast restoration, independent of the legacy
+                // sharpen slider. Limit edge overshoot and avoid sharpening the AA result.
+                float fine = ReconLuma(baseRgb)-0.25*(ReconLuma(ReconSample(uv+float2(px.x,0)))+ReconLuma(ReconSample(uv-float2(px.x,0)))+ReconLuma(ReconSample(uv+float2(0,px.y)))+ReconLuma(ReconSample(uv-float2(0,px.y))));
+                float broad = ReconLuma(baseRgb)-0.25*(ReconLuma(ReconSample(uv+float2(2*px.x,0)))+ReconLuma(ReconSample(uv-float2(2*px.x,0)))+ReconLuma(ReconSample(uv+float2(0,2*px.y)))+ReconLuma(ReconSample(uv-float2(0,2*px.y))));
+                float detail = fine*lerp(0.65,1.15,extreme)+broad*lerp(0.20,0.40,extreme);
+                detail *= (1.0-lerp(0.88,0.25,extreme)*blend)*lerp(smoothstep(0.003,0.020,abs(detail)),1.0,extreme)*(1.0-reduce);
+                detail *= lerp(1.0,2.4,extreme);
+                float limit = lerp(0.10,0.24,extreme);
+                return saturate(c+clamp(detail,-limit,limit));
+            }
             float4 PS(VertexOut input) : SV_Target
             {
                 float2 texel = 1.0 / Dimensions.xy;
-                float3 c = PostOptions.z > 0.5 ? UpscaleCatmullRom(input.uv) :
-                    Converted.Sample(LinearSample, input.uv).rgb;
-                // Postprocess order is native chroma/YUV decode + debanding,
+                float3 c;
+                if (PostOptions.z > 3.5) c = ReconstructUltra(input.uv);
+                else if (PostOptions.z > 2.5) c = AreaDownscale(input.uv);
+                else if (PostOptions.z > 1.5) c = EdgeDirectedScale(input.uv);
+                else if (PostOptions.z > 0.5) c = UpscaleCatmullRom(input.uv);
+                else c = Converted.Sample(LinearSample,input.uv).rgb;
+                // Postprocess order is native chroma/YUV decode + restoration,
                 // optional native AA, output upscaling, sharpening, interpolation.
                 if (abs(Settings.x) > 0.001)
                 {
-                    float3 surround = (Converted.Sample(LinearSample, input.uv + float2(texel.x,0)).rgb +
-                                       Converted.Sample(LinearSample, input.uv - float2(texel.x,0)).rgb +
-                                       Converted.Sample(LinearSample, input.uv + float2(0,texel.y)).rgb +
-                                       Converted.Sample(LinearSample, input.uv - float2(0,texel.y)).rgb) * 0.25;
+                    float3 sr=Converted.Sample(LinearSample, input.uv + float2(texel.x,0)).rgb;
+                    float3 sl=Converted.Sample(LinearSample, input.uv - float2(texel.x,0)).rgb;
+                    float3 sb=Converted.Sample(LinearSample, input.uv + float2(0,texel.y)).rgb;
+                    float3 st=Converted.Sample(LinearSample, input.uv - float2(0,texel.y)).rgb;
+                    float3 surround=(sr+sl+sb+st)*0.25;
                     if (Settings.x < 0.0)
                         c = lerp(c, surround, saturate(-Settings.x));
                     else
-                        c = saturate(c + clamp(c-surround,-0.18,0.18)*Settings.x);
+                        {
+                        float detail = dot(c-surround,float3(0.2126,0.7152,0.0722));
+                        if (PostOptions.x > 4.5)
+                        {
+                            // Moderate luma-only boost on the repaired image,
+                            // with a noise floor and local range guard.
+                            float center=RepairY(Converted.Sample(LinearSample,input.uv).rgb);
+                            float yl=RepairY(sl);
+                            float yr=RepairY(sr);
+                            float yt=RepairY(st);
+                            float yb=RepairY(sb);
+                            float lo=min(center,min(min(yl,yr),min(yt,yb)));
+                            float hi=max(center,max(max(yl,yr),max(yt,yb)));
+                            float localDetail=center-0.25*(yl+yr+yt+yb);
+                            float amount=localDetail*min(Settings.x,0.65)*smoothstep(0.006,0.025,abs(localDetail));
+                            float baseY=RepairY(c);
+                            float target=clamp(baseY+clamp(amount,-0.025,0.025),min(lo,baseY),max(hi,baseY));
+                            c=saturate(c+(target-baseY));
+                            return float4(c,1);
+                        }
+                        float gain = Settings.x * smoothstep(0.002,0.018,abs(detail)) * (1.0-0.55*smoothstep(0.07,0.24,abs(detail)));
+                        c = saturate(c + clamp(detail*gain,-0.075,0.075));
+                    }
                 }
                 if (ChromaCoordinates.z > 0.5 && ChromaCoordinates.z < 1.5 && PostOptions.w < 0.001 &&
                     abs(input.uv.x-0.5) < 1.5/Dimensions.z)
                     c = float3(1.0,1.0,0.0); // yellow divider, only in split diagnostic
                 return float4(c,1);
+            }
+            // Spatial reconstruction only: no temporal history or extra queued frame.
+            float LanczosWeight(float x)
+            {
+                x=abs(x);
+                if(x<0.0001) return 1.0;
+                if(x>=2.0) return 0.0;
+                float p=3.14159265*x;
+                return sin(p)*sin(p*0.5)/(p*p*0.5);
+            }
+            float3 SuperLanczos(float2 uv)
+            {
+                float2 pos=uv*Dimensions.xy-0.5, cell=floor(pos), f=frac(pos);
+                float3 sum=0; float total=0;
+                [unroll] for(int j=-1;j<=2;j++)
+                {
+                    [unroll] for(int i=-1;i<=2;i++)
+                    {
+                        float w=LanczosWeight(i-f.x)*LanczosWeight(j-f.y);
+                        sum+=Converted.SampleLevel(LinearSample,(cell+float2(i,j)+0.5)/Dimensions.xy,0).rgb*w;
+                        total+=w;
+                    }
+                }
+                float3 a=Converted.SampleLevel(LinearSample,(cell+float2(0.5,0.5))/Dimensions.xy,0).rgb;
+                float3 b=Converted.SampleLevel(LinearSample,(cell+float2(1.5,0.5))/Dimensions.xy,0).rgb;
+                float3 c=Converted.SampleLevel(LinearSample,(cell+float2(0.5,1.5))/Dimensions.xy,0).rgb;
+                float3 d=Converted.SampleLevel(LinearSample,(cell+float2(1.5,1.5))/Dimensions.xy,0).rgb;
+                return clamp(sum/max(total,0.0001),min(min(a,b),min(c,d)),max(max(a,b),max(c,d)));
+            }
+            float4 SuperReconstructPS(VertexOut input) : SV_Target
+            {
+                float3 c;
+                if(PostOptions.z>3.5) c=SuperLanczos(input.uv);
+                else if(PostOptions.z>1.5) c=EdgeDirectedScale(input.uv);
+                else c=UpscaleCatmullRom(input.uv);
+                return float4(saturate(c),1);
+            }
+            Texture2D<float4> SuperImage : register(t9);
+            float3 SuperArea(float2 uv,float2 footprint,float2 ratio)
+            {
+                // For an aligned 2:1 resolve, the old four bilinear taps along
+                // each axis have effective weights (1,7,7,1)/16. Two bilinear
+                // taps at +/- 5/8 source texel reproduce those same weights.
+                // Keep the original kernel for fractional viewport origins or ratios.
+                [branch] if (all(ratio == float2(2,2)) && all(Presentation.xy == floor(Presentation.xy)))
+                {
+                    float2 d = footprint * 0.3125;
+                    return (SuperImage.SampleLevel(LinearSample,uv+float2(-d.x,-d.y),0).rgb +
+                            SuperImage.SampleLevel(LinearSample,uv+float2( d.x,-d.y),0).rgb +
+                            SuperImage.SampleLevel(LinearSample,uv+float2(-d.x, d.y),0).rgb +
+                            SuperImage.SampleLevel(LinearSample,uv+float2( d.x, d.y),0).rgb)*0.25;
+                }
+                // Zero footprint on one axis previously repeated each tap four times.
+                [branch] if (footprint.x == 0 || footprint.y == 0)
+                {
+                    float3 lineAccum=0;
+                    [unroll] for(int k=0;k<4;k++)
+                        lineAccum+=SuperImage.SampleLevel(LinearSample,uv+(k-1.5)*footprint*0.25,0).rgb;
+                    return lineAccum*0.25;
+                }
+                // Original 4x4 quadrature for all other sizes.
+                float3 sum=0;
+                [unroll] for(int j=0;j<4;j++)
+                {
+                    [unroll] for(int i=0;i<4;i++)
+                        sum+=SuperImage.SampleLevel(LinearSample,uv+(float2(i,j)-1.5)*footprint*0.25,0).rgb;
+                }
+                return sum/16.0;
+            }
+            float4 SuperResolvePS(VertexOut input) : SV_Target
+            {
+                uint w,h; SuperImage.GetDimensions(w,h);
+                float2 outSize=max(Presentation.zw,float2(1,1));
+                float2 ratio=float2(w,h)/outSize;
+                // At a 1:1 presentation, sample the actual reconstructed texel.
+                float2 footprint=step(float2(1.01,1.01),ratio)/outSize;
+                float2 uv=input.uv;
+                float3 c=any(ratio>1.01) ? SuperArea(uv,footprint,ratio) : SuperImage.SampleLevel(LinearSample,uv,0).rgb;
+                if(abs(Settings.x)>0.001)
+                {
+                    float2 p=1.0/outSize;
+                    float3 l=SuperImage.SampleLevel(LinearSample,uv-float2(p.x,0),0).rgb;
+                    float3 r=SuperImage.SampleLevel(LinearSample,uv+float2(p.x,0),0).rgb;
+                    float3 t=SuperImage.SampleLevel(LinearSample,uv-float2(0,p.y),0).rgb;
+                    float3 b=SuperImage.SampleLevel(LinearSample,uv+float2(0,p.y),0).rgb;
+                    float3 avg=(l+r+t+b)*0.25;
+                    if(Settings.x<0) c=lerp(c,avg,saturate(-Settings.x));
+                    else
+                    {
+                        float y=RepairY(c), detail=y-RepairY(avg);
+                        float lo=min(y,min(min(RepairY(l),RepairY(r)),min(RepairY(t),RepairY(b))));
+                        float hi=max(y,max(max(RepairY(l),RepairY(r)),max(RepairY(t),RepairY(b))));
+                        float delta=clamp(detail*Settings.x*smoothstep(0.004,0.025,abs(detail)),-0.05,0.05);
+                        c+=clamp(y+delta,lo,hi)-y;
+                    }
+                }
+                return float4(saturate(c),1);
+            }
+            Texture2D<float4> ComparedOutput : register(t7);
+            Texture2D<float4> GainReference : register(t8);
+            float4 ComparePS(VertexOut input) : SV_Target
+            {
+                float2 uv = input.uv;
+                bool leftHalf = uv.x < 0.5;
+                if (RestorationOptions.z > 5.5 && RestorationOptions.z < 6.5) return float4(1,0,0,1);
+                if (RestorationOptions.z > 4.5 && RestorationOptions.z < 5.5)
+                {
+                    // Each half shows precisely the same central crop at 2x scale.
+                    uv = float2(0.375 + frac(input.uv.x*2.0)*0.25, 0.25+input.uv.y*0.5);
+                }
+                float2 outUV = (Presentation.xy+uv*Presentation.zw)/Dimensions.zw;
+                float3 processed = ComparedOutput.SampleLevel(LinearSample,outUV,0).rgb;
+                // IDs 11..510 encode gain 1..500. Signed extrapolation, not brightness.
+                // The independent reference uses identical FP16 decode and bilinear sampling.
+                if (RestorationOptions.z >= 11.0)
+                {
+                    float gain = clamp(RestorationOptions.z - 10.0,1.0,500.0);
+                    if (gain <= 1.0) return float4(saturate(processed),1);
+                    float3 reference = GainReference.SampleLevel(LinearSample,uv,0).rgb;
+                    return float4(saturate(reference + (processed-reference)*gain),1);
+                }
+                if (RestorationOptions.z > 6.5 && RestorationOptions.z < 7.5) return float4(1.0-processed,1);
+                if (RestorationOptions.z > 7.5 && RestorationOptions.z < 8.5)
+                {
+                    float3 blur = 0;
+                    float2 lo = (Presentation.xy+0.5)/Dimensions.zw;
+                    float2 hi = (Presentation.xy+Presentation.zw-0.5)/Dimensions.zw;
+                    [loop] for (int j=-4;j<=4;j++)
+                        [loop] for (int i=-4;i<=4;i++)
+                            blur += ComparedOutput.SampleLevel(LinearSample,clamp(outUV+float2(i,j)*5.0/Dimensions.zw,lo,hi),0).rgb;
+                    return float4(blur/81.0,1);
+                }
+                if (RestorationOptions.z > 9.5) { float gray = dot(processed,float3(0.2126,0.7152,0.0722)); return float4(gray,gray,gray,1); }
+                // These modes have a separately decoded, FP16 reference. Other
+                // diagnostics return above without sampling this resource.
+                float3 baselineRgb = GainReference.SampleLevel(LinearSample,uv,0).rgb;
+                if (RestorationOptions.z > 8.5 && RestorationOptions.z < 9.5)
+                    return float4(saturate(abs(processed-baselineRgb)*32.0),1);
+                if (RestorationOptions.z > 3.5 && RestorationOptions.z < 4.5)
+                    return float4(saturate(abs(processed-baselineRgb)*8.0),1);
+                if (abs(input.uv.x-0.5)<1.5/max(Presentation.z,1.0)) return float4(1,1,0,1);
+                return float4(leftHalf ? baselineRgb : processed,1);
             }
             // Contrast-adaptive 5-tap output-resolution sharpener, conceptually
             // similar to RCAS. Not an exact AMD FidelityFX implementation.
@@ -495,11 +1037,15 @@ namespace Broadcaster
             {
                 float2 uv = input.uv;
                 float2 p = 1.0 / Dimensions.zw;
-                float3 c = Upscaled.SampleLevel(LinearSample, uv, 0).rgb;
-                float3 n = Upscaled.SampleLevel(LinearSample, uv - float2(0,p.y), 0).rgb;
-                float3 s = Upscaled.SampleLevel(LinearSample, uv + float2(0,p.y), 0).rgb;
-                float3 e = Upscaled.SampleLevel(LinearSample, uv + float2(p.x,0), 0).rgb;
-                float3 w = Upscaled.SampleLevel(LinearSample, uv - float2(p.x,0), 0).rgb;
+                float2 lower = (Presentation.xy+0.5)/Dimensions.zw;
+                float2 upper = (Presentation.xy+Presentation.zw-0.5)/Dimensions.zw;
+                float3 c = Upscaled.SampleLevel(LinearSample,uv,0).rgb;
+                if (any(input.position.xy < Presentation.xy) || any(input.position.xy >= Presentation.xy+Presentation.zw))
+                    return float4(0,0,0,1);
+                float3 n = Upscaled.SampleLevel(LinearSample, clamp(uv-float2(0,p.y),lower,upper),0).rgb;
+                float3 s = Upscaled.SampleLevel(LinearSample, clamp(uv+float2(0,p.y),lower,upper),0).rgb;
+                float3 e = Upscaled.SampleLevel(LinearSample, clamp(uv+float2(p.x,0),lower,upper),0).rgb;
+                float3 w = Upscaled.SampleLevel(LinearSample, clamp(uv-float2(p.x,0),lower,upper),0).rgb;
                 float3 mn = min(c,min(min(n,s),min(e,w)));
                 float3 mx = max(c,max(max(n,s),max(e,w)));
                 float localRange = max(max(mx.r-mn.r,mx.g-mn.g),mx.b-mn.b);
@@ -507,7 +1053,8 @@ namespace Broadcaster
                 float noiseLimit = smoothstep(0.008,0.040,localRange);
                 float edgeLimit = 1.0 - 0.50*saturate((localRange-0.22)*2.5);
                 float gain = PostOptions.w * noiseLimit * edgeLimit;
-                float3 candidate = c + gain * (4.0*c - n-s-e-w);
+                float detail = dot(4.0*c-n-s-e-w,float3(0.2126,0.7152,0.0722));
+                float3 candidate = c + clamp(detail*gain,-0.07,0.07);
                 // Prevent ringing/bright and dark halos on high-contrast UI edges.
                 float3 tolerance = 0.015 + 0.012 * abs(localLight - 0.5);
                 float3 sharpened = saturate(clamp(candidate,mn-tolerance,mx+tolerance));
@@ -730,23 +1277,39 @@ namespace Broadcaster
             _forcedNativeFormat = string.IsNullOrWhiteSpace(profile.SourceFormat) ||
                 string.Equals(profile.SourceFormat, "Auto", StringComparison.OrdinalIgnoreCase)
                 ? null : profile.SourceFormat.Trim();
-            _chromaDebugView = Math.Max(0, Math.Min(2, chromaDebugView));
+            _chromaDebugView = Math.Max(0, Math.Min(AppConfig.MaxVideoDiagnostic, chromaDebugView));
             // An A/B measurement must isolate chroma reconstruction from other
             // filters, without modifying the user's saved profile.
-            _gpuEnhancementsEnabled = profile.GpuEnhancementsEnabled && _chromaDebugView == 0;
+            _gpuEnhancementsEnabled = profile.GpuEnhancementsEnabled && (_chromaDebugView == 0 || FullPipelineDiagnostic);
+            _superScaleMode = !_gpuEnhancementsEnabled ? 0 :
+                string.Equals(profile.UpscalingFilter, "SuperCatmull2", StringComparison.OrdinalIgnoreCase) ? 1 :
+                string.Equals(profile.UpscalingFilter, "SuperEdge133", StringComparison.OrdinalIgnoreCase) ? 2 :
+                string.Equals(profile.UpscalingFilter, "SuperEdge2", StringComparison.OrdinalIgnoreCase) ? 3 :
+                string.Equals(profile.UpscalingFilter, "SuperLanczos2", StringComparison.OrdinalIgnoreCase) ? 4 : 0;
             _highQualityUpscale = _gpuEnhancementsEnabled &&
                 !string.Equals(profile.UpscalingFilter, "Bilinear", StringComparison.OrdinalIgnoreCase);
-            _useAdaptiveSharp = _gpuEnhancementsEnabled &&
-                string.Equals(profile.UpscalingFilter, "AdaptiveSharp", StringComparison.OrdinalIgnoreCase);
+            _reconstructionLevel = !_gpuEnhancementsEnabled ? 0 :
+                string.Equals(profile.UpscalingFilter, "ReconstructionExtreme", StringComparison.OrdinalIgnoreCase) ? 2 :
+                string.Equals(profile.UpscalingFilter, "ReconstructionUltra", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+            _edgeDirectedUpscale = _gpuEnhancementsEnabled &&
+                string.Equals(profile.UpscalingFilter, "EdgeDirected", StringComparison.OrdinalIgnoreCase);
+            _useAdaptiveSharp = _gpuEnhancementsEnabled && _superScaleMode == 0 &&
+                (string.Equals(profile.UpscalingFilter, "AdaptiveSharp", StringComparison.OrdinalIgnoreCase) ||
+                 (!string.Equals(profile.ChromaUpsamplingMode, "ChromaRepair", StringComparison.OrdinalIgnoreCase) && profile.SharpenEnabled && profile.SharpenAmount > 0));
             _antiAliasingMode = !_gpuEnhancementsEnabled ? "Off" :
                 string.Equals(profile.AntiAliasingMode, "FXAA", StringComparison.OrdinalIgnoreCase) ? "FXAA" :
                 string.Equals(profile.AntiAliasingMode, "SMAA", StringComparison.OrdinalIgnoreCase) ? "SMAA" : "Off";
             _chromaMode = !_gpuEnhancementsEnabled ? 0 :
+                string.Equals(profile.ChromaUpsamplingMode, "ChromaRepair", StringComparison.OrdinalIgnoreCase) ? 5 :
+                string.Equals(profile.ChromaUpsamplingMode, "ChromaUltra", StringComparison.OrdinalIgnoreCase) ? 4 :
                 string.Equals(profile.ChromaUpsamplingMode, "Bicubic", StringComparison.OrdinalIgnoreCase) ? 1 :
                 string.Equals(profile.ChromaUpsamplingMode, "Adaptive", StringComparison.OrdinalIgnoreCase) ? 2 :
                 string.Equals(profile.ChromaUpsamplingMode, "LumaGuided", StringComparison.OrdinalIgnoreCase) ? 3 : 0;
             _debandAmount = _gpuEnhancementsEnabled && profile.DebandEnabled ?
                 Math.Max(0, Math.Min(100, profile.DebandStrength)) / 100f : 0f;
+            _restorationAmount = _gpuEnhancementsEnabled ? Math.Max(0, Math.Min(100, profile.RestorationStrength)) / 100f : 0f;
+            _deblockAmount = _gpuEnhancementsEnabled ? Math.Max(0, Math.Min(100, profile.DeblockStrength)) / 100f : 0f;
+            _deringAmount = _gpuEnhancementsEnabled ? Math.Max(0, Math.Min(100, profile.DeringStrength)) / 100f : 0f;
             _requestedSourceFps = sourceFps > 0 && sourceFps <= 1000 ? sourceFps : 60.0;
             _observedSourceFps = _requestedSourceFps; // avoid wrong 60 FPS assumption for 20/25/30 FPS modes
             _previewVsync = previewVsync;
@@ -780,7 +1343,7 @@ namespace Broadcaster
                     ", chromaDiagnostic=" + _chromaDebugView +
                     " -> YUV/RGB -> native debanding=" + _debandAmount.ToString("0.00") +
                     " -> AA=" + _antiAliasingMode + " -> upscale=" +
-                    (_highQualityUpscale ? "Catmull-Rom" : "Bilinear") +
+                    (_reconstructionLevel > 0 ? "Reconstruction level " + _reconstructionLevel : _highQualityUpscale ? "Catmull-Rom" : "Bilinear") +
                     " -> adaptiveSharp=" + _useAdaptiveSharp +
                     " -> interpolation=X" + _interpolationFactor);
                 if (!_running) return;
@@ -1022,7 +1585,7 @@ namespace Broadcaster
                 ", appliedRange=" + (_range == 1 ? "Full" : "Limited"));
         }
 
-        private void SetPresentationViewport(SharpDX.Direct3D11.DeviceContext context)
+        private void CalculatePresentationViewport()
         {
             double aspect = _sourceWidth * _displayPixelAspect / Math.Max(1, _sourceHeight);
             double target = (double)_surfaceWidth / Math.Max(1, _surfaceHeight);
@@ -1038,8 +1601,11 @@ namespace Broadcaster
             }
             _presentationX = (_surfaceWidth - _presentationWidth) * 0.5f;
             _presentationY = (_surfaceHeight - _presentationHeight) * 0.5f;
+        }
+        private void SetPresentationViewport(SharpDX.Direct3D11.DeviceContext context, RenderTargetView target)
+        {
             if (_presentationX > 0.5f || _presentationY > 0.5f)
-                context.ClearRenderTargetView(_rtv, new SharpDX.Mathematics.Interop.RawColor4(0, 0, 0, 1));
+                context.ClearRenderTargetView(target, new SharpDX.Mathematics.Interop.RawColor4(0, 0, 0, 1));
             context.Rasterizer.SetViewport(_presentationX, _presentationY,
                 _presentationWidth, _presentationHeight);
         }
@@ -1097,21 +1663,44 @@ namespace Broadcaster
             _convertedTexture = new Texture2D(_device, new Texture2DDescription
             {
                 Width = _sourceWidth, Height = _sourceHeight,
-                ArraySize = 1, MipLevels = 1, Format = DxgiFormat.B8G8R8A8_UNorm,
+                ArraySize = 1, MipLevels = 1, Format = NeedsDiagnosticReference || UseRestoration || _superScaleMode > 0 || _reconstructionLevel > 0 || _chromaMode >= 4 || _antiAliasingMode != "Off" || _inputMode == 4 ? DxgiFormat.R16G16B16A16_Float : DxgiFormat.B8G8R8A8_UNorm,
                 BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource,
                 CpuAccessFlags = CpuAccessFlags.None, Usage = D3DResourceUsage.Default,
                 SampleDescription = new SampleDescription(1, 0)
             });
             _convertedRtv = new RenderTargetView(_device, _convertedTexture);
             _convertedSrv = new ShaderResourceView(_device, _convertedTexture);
+            if (NeedsDiagnosticReference)
+            {
+                // Both native paths have the same FP16 storage precision.
+                _gainReferenceTexture = new Texture2D(_device, _convertedTexture.Description);
+                _gainReferenceRtv = new RenderTargetView(_device, _gainReferenceTexture);
+                _gainReferenceSrv = new ShaderResourceView(_device, _gainReferenceTexture);
+            }
+            if (UseRestoration)
+            {
+                _restoreTexture = new Texture2D(_device, new Texture2DDescription
+                {
+                    Width = _sourceWidth, Height = _sourceHeight, ArraySize = 1, MipLevels = 1,
+                    Format = DxgiFormat.R16G16B16A16_Float, BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource,
+                    CpuAccessFlags = CpuAccessFlags.None, Usage = D3DResourceUsage.Default,
+                    SampleDescription = new SampleDescription(1, 0)
+                });
+                _restoreRtv = new RenderTargetView(_device, _restoreTexture);
+                _restoreSrv = new ShaderResourceView(_device, _restoreTexture);
+                using (var code = ShaderBytecode.Compile(Hlsl, "RestorePS", "ps_4_0").Bytecode)
+                    _restoreShader = new PixelShader(_device, code);
+            }
+            if (_superScaleMode > 0) CreateSuperTarget();
             if (_useAdaptiveSharp) CreateAdaptiveSharpTarget();
+            if (FullPipelineDiagnostic) CreateComparisonTarget();
             if (_interpolateFrames) CreateInterpolationTargets();
 
             // Textures supplémentaires créées UNIQUEMENT si un filtre est sélectionné.
             // En Off, aucun coût GPU/mémoire supplémentaire par rapport au moteur YUY2 stable.
             if (_antiAliasingMode != "Off")
             {
-                CreateFilterTarget(out _aaTexture, out _aaRtv, out _aaSrv);
+                CreateFilterTarget(out _aaTexture, out _aaRtv, out _aaSrv, true);
                 if (_antiAliasingMode == "SMAA")
                 {
                     CreateFilterTarget(out _edgeTexture, out _edgeRtv, out _edgeSrv);
@@ -1125,6 +1714,11 @@ namespace Broadcaster
                 _convertShader = new PixelShader(_device, conversionCode);
             using (var pixelCode = ShaderBytecode.Compile(Hlsl, "PS", "ps_4_0").Bytecode)
                 _pixelShader = new PixelShader(_device, pixelCode);
+            if (FullPipelineDiagnostic)
+            {
+                using (var code = ShaderBytecode.Compile(Hlsl, "ComparePS", "ps_4_0").Bytecode)
+                    _comparisonShader = new PixelShader(_device, code);
+            }
             if (_useAdaptiveSharp)
             {
                 using (var code = ShaderBytecode.Compile(Hlsl, "AdaptiveSharpenPS", "ps_4_0").Bytecode)
@@ -1162,11 +1756,10 @@ namespace Broadcaster
                         _smaaBlendShader = new PixelShader(_device, code);
                 }
             }
-            _paramsBuffer = new D3DBuffer(_device, new BufferDescription
-            {
-                SizeInBytes = 64, BindFlags = BindFlags.ConstantBuffer,
-                Usage = D3DResourceUsage.Default, CpuAccessFlags = CpuAccessFlags.None
-            });
+            _paramsBuffer = CreateShaderConstantsBuffer();
+            if (_superScaleMode > 0) _superParamsBuffer = CreateShaderConstantsBuffer();
+            if (NeedsDiagnosticReference) _referenceParamsBuffer = CreateShaderConstantsBuffer();
+            _paramsValid = _superParamsValid = _referenceParamsValid = false;
             _sampler = new SamplerState(_device, new SamplerStateDescription
             {
                 Filter = Filter.MinMagMipLinear,
@@ -1179,12 +1772,36 @@ namespace Broadcaster
             });
         }
 
+        private void CreateSuperTarget()
+        {
+            // Fixed source-relative size, independent of the window. Limit extra allocation
+            // to UHD; sources already above UHD are not reconstructed to a smaller texture.
+            double requested = _superScaleMode == 2 ? 4.0/3.0 : 2.0;
+            double factor = Math.Max(1.0, Math.Min(requested, Math.Min(3840.0/_sourceWidth,2160.0/_sourceHeight)));
+            _superWidth = Math.Max(1,(int)Math.Round(_sourceWidth*factor));
+            _superHeight = Math.Max(1,(int)Math.Round(_sourceHeight*factor));
+            _superTexture = new Texture2D(_device, new Texture2DDescription
+            {
+                Width = _superWidth, Height = _superHeight, ArraySize = 1, MipLevels = 1,
+                Format = DxgiFormat.R16G16B16A16_Float,
+                BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource,
+                Usage = D3DResourceUsage.Default, CpuAccessFlags = CpuAccessFlags.None,
+                SampleDescription = new SampleDescription(1,0)
+            });
+            _superRtv = new RenderTargetView(_device,_superTexture);
+            _superSrv = new ShaderResourceView(_device,_superTexture);
+            using (var code = ShaderBytecode.Compile(Hlsl,"SuperReconstructPS","ps_4_0").Bytecode)
+                _superReconstructShader = new PixelShader(_device,code);
+            using (var code = ShaderBytecode.Compile(Hlsl,"SuperResolvePS","ps_4_0").Bytecode)
+                _superResolveShader = new PixelShader(_device,code);
+        }
+
         private void CreateAdaptiveSharpTarget()
         {
             _adaptiveTexture = new Texture2D(_device, new Texture2DDescription
             {
                 Width = _surfaceWidth, Height = _surfaceHeight,
-                ArraySize = 1, MipLevels = 1, Format = DxgiFormat.B8G8R8A8_UNorm,
+                ArraySize = 1, MipLevels = 1, Format = DxgiFormat.R16G16B16A16_Float,
                 Usage = D3DResourceUsage.Default,
                 BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource,
                 CpuAccessFlags = CpuAccessFlags.None,
@@ -1199,6 +1816,26 @@ namespace Broadcaster
             _adaptiveSrv?.Dispose(); _adaptiveSrv = null;
             _adaptiveRtv?.Dispose(); _adaptiveRtv = null;
             _adaptiveTexture?.Dispose(); _adaptiveTexture = null;
+        }
+
+        private void CreateComparisonTarget()
+        {
+            _comparisonTexture = new Texture2D(_device, new Texture2DDescription
+            {
+                Width = _surfaceWidth, Height = _surfaceHeight, ArraySize = 1, MipLevels = 1,
+                Format = NeedsDiagnosticReference ? DxgiFormat.R16G16B16A16_Float : DxgiFormat.B8G8R8A8_UNorm,
+                Usage = D3DResourceUsage.Default,
+                BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource,
+                CpuAccessFlags = CpuAccessFlags.None, SampleDescription = new SampleDescription(1,0)
+            });
+            _comparisonRtv = new RenderTargetView(_device,_comparisonTexture);
+            _comparisonSrv = new ShaderResourceView(_device,_comparisonTexture);
+        }
+        private void ReleaseComparisonTarget()
+        {
+            _comparisonSrv?.Dispose(); _comparisonSrv = null;
+            _comparisonRtv?.Dispose(); _comparisonRtv = null;
+            _comparisonTexture?.Dispose(); _comparisonTexture = null;
         }
 
         private void CreateInterpolationTargets()
@@ -1232,12 +1869,12 @@ namespace Broadcaster
             _hasPreviousFrame = false;
         }
 
-        private void CreateFilterTarget(out Texture2D texture, out RenderTargetView target, out ShaderResourceView view)
+        private void CreateFilterTarget(out Texture2D texture, out RenderTargetView target, out ShaderResourceView view, bool color = false)
         {
             texture = new Texture2D(_device, new Texture2DDescription
             {
                 Width = _sourceWidth, Height = _sourceHeight,
-                ArraySize = 1, MipLevels = 1, Format = DxgiFormat.B8G8R8A8_UNorm,
+                ArraySize = 1, MipLevels = 1, Format = color ? DxgiFormat.R16G16B16A16_Float : DxgiFormat.B8G8R8A8_UNorm,
                 BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource,
                 CpuAccessFlags = CpuAccessFlags.None, Usage = D3DResourceUsage.Default,
                 SampleDescription = new SampleDescription(1, 0)
@@ -1261,11 +1898,13 @@ namespace Broadcaster
             _rtv = null;
             ReleaseInterpolationTargets();
             ReleaseAdaptiveSharpTarget();
+            ReleaseComparisonTarget();
             _device.ImmediateContext.ClearState();
             _swapChain.ResizeBuffers(2, w, h, DxgiFormat.B8G8R8A8_UNorm, SwapChainFlags.None);
             _surfaceWidth = w; _surfaceHeight = h;
             CreateRenderTarget();
             if (_useAdaptiveSharp) CreateAdaptiveSharpTarget();
+            if (FullPipelineDiagnostic) CreateComparisonTarget();
             if (_interpolateFrames) CreateInterpolationTargets();
         }
 
@@ -1406,6 +2045,34 @@ namespace Broadcaster
             public Vector4 Settings;
             public Vector4 PostOptions;
             public Vector4 ChromaCoordinates;
+            public Vector4 RestorationOptions;
+            public Vector4 Presentation;
+        }
+
+        private D3DBuffer CreateShaderConstantsBuffer()
+        {
+            return new D3DBuffer(_device, new BufferDescription
+            {
+                SizeInBytes = 96, BindFlags = BindFlags.ConstantBuffer,
+                Usage = D3DResourceUsage.Default, CpuAccessFlags = CpuAccessFlags.None
+            });
+        }
+
+        private static bool SameVector(Vector4 a, Vector4 b)
+        {
+            // Exact comparisons, rather than a tolerance-based vector comparison.
+            return a.X == b.X && a.Y == b.Y && a.Z == b.Z && a.W == b.W;
+        }
+
+        private static void UpdateConstantsIfChanged(SharpDX.Direct3D11.DeviceContext context,
+            D3DBuffer buffer, ref ShaderConstants values, ref ShaderConstants cached, ref bool valid)
+        {
+            if (valid && SameVector(values.Dimensions, cached.Dimensions) && SameVector(values.Settings, cached.Settings) &&
+                SameVector(values.PostOptions, cached.PostOptions) && SameVector(values.ChromaCoordinates, cached.ChromaCoordinates) &&
+                SameVector(values.RestorationOptions, cached.RestorationOptions) && SameVector(values.Presentation, cached.Presentation)) return;
+            context.UpdateSubresource(ref values, buffer);
+            cached = values;
+            valid = true;
         }
 
         private int Draw()
@@ -1413,11 +2080,14 @@ namespace Broadcaster
             if (_interpolateFrames && !_canGenerateFrames)
                 InvalidateInterpolationHistory();
             var context = _device.ImmediateContext;
+            CalculatePresentationViewport();
             // Negative or zero enabled sharpening means softness/neutrality;
             // never override that explicit user choice with adaptive sharpening.
+            bool enlarged = _presentationWidth > _sourceWidth * 1.01 || _presentationHeight > _sourceHeight * 1.01;
+            bool reduced = _presentationWidth < _sourceWidth * 0.99 || _presentationHeight < _sourceHeight * 0.99;
+            float scalingMode = _reconstructionLevel > 0 ? 4f : !_highQualityUpscale ? 0f : reduced ? 3f : enlarged ? (_edgeDirectedUpscale ? 2f : 1f) : 0f;
             bool adaptiveSharp = _useAdaptiveSharp &&
-                (!_profile.SharpenEnabled || _profile.SharpenAmount > 0) &&
-                (_surfaceWidth > _sourceWidth * 1.01 || _surfaceHeight > _sourceHeight * 1.01);
+                (!_profile.SharpenEnabled || _profile.SharpenAmount > 0) && (enlarged || reduced || string.Equals(_profile.UpscalingFilter, "AdaptiveSharp", StringComparison.OrdinalIgnoreCase));
             _lastAdaptiveSharpenActive = adaptiveSharp;
             var options = new ShaderConstants
             {
@@ -1430,15 +2100,15 @@ namespace Broadcaster
                         : Math.Max(-100, _profile.SharpenAmount) / 100f) : 0f,
                     _inputMode, _matrix, _range),
                 PostOptions = new Vector4(_chromaMode, _debandAmount,
-                    _highQualityUpscale &&
-                    (_surfaceWidth > _sourceWidth * 1.01 || _surfaceHeight > _sourceHeight * 1.01)
-                        ? 1f : 0f,
+                    scalingMode,
                     adaptiveSharp ? (_profile.SharpenEnabled && _profile.SharpenAmount > 0
-                        ? Math.Min(0.25f, _profile.SharpenAmount / 500f) : 0.12f) : 0f),
+                        ? Math.Min(0.35f, _profile.SharpenAmount / 250f) : 0.12f) : 0f),
                 ChromaCoordinates = new Vector4(_chromaOffsetX, _chromaOffsetY,
-                    (_inputMode == 0 || _inputMode == 4) ? _chromaDebugView : 0, 0)
+                    ((_inputMode == 0 || _inputMode == 4) && !FullPipelineDiagnostic) ? _chromaDebugView : 0, _restorationAmount),
+                RestorationOptions = new Vector4(_deblockAmount, _deringAmount, FullPipelineDiagnostic ? _chromaDebugView : 0, _reconstructionLevel),
+                Presentation = new Vector4(_presentationX, _presentationY, _presentationWidth, _presentationHeight)
             };
-            context.UpdateSubresource(ref options, _paramsBuffer);
+            UpdateConstantsIfChanged(context, _paramsBuffer, ref options, ref _cachedParams, ref _paramsValid);
             context.InputAssembler.PrimitiveTopology = PrimitiveTopology.TriangleList;
             context.VertexShader.Set(_vertexShader);
             context.PixelShader.SetSampler(0, _sampler);
@@ -1446,12 +2116,17 @@ namespace Broadcaster
 
             // Unscaled, zero-sharpen frames can be decoded directly into the
             // backbuffer: one GPU render pass instead of two (especially 4K).
-            bool noSharpen = !_gpuEnhancementsEnabled || !_profile.SharpenEnabled || _profile.SharpenAmount == 0;
-            bool directConversion = !_canGenerateFrames && _chromaDebugView == 0 && _antiAliasingMode == "Off" && noSharpen && _debandAmount == 0f &&
+            bool noSharpen = !adaptiveSharp && (!_gpuEnhancementsEnabled || !_profile.SharpenEnabled || _profile.SharpenAmount == 0);
+            bool directConversion = _superScaleMode == 0 && !_canGenerateFrames && _chromaDebugView == 0 && _antiAliasingMode == "Off" && noSharpen && !UseRestoration && _reconstructionLevel == 0 &&
                                     _sourceWidth == _surfaceWidth && _sourceHeight == _surfaceHeight &&
                                     Math.Abs(_displayPixelAspect - 1.0) < 0.0001;
             if (directConversion)
             {
+                if (_lastRenderPathKind != 0)
+                {
+                    _lastRenderPath = "conversion directe";
+                    _lastRenderPathKind = 0;
+                }
                 context.OutputMerger.SetTargets(_rtv);
                 context.Rasterizer.SetViewport(0, 0, _surfaceWidth, _surfaceHeight);
                 context.PixelShader.Set(_convertShader);
@@ -1462,6 +2137,25 @@ namespace Broadcaster
                 return 1;
             }
 
+            // Independent neutral reference, from the exact same uploaded frame.
+            if (NeedsDiagnosticReference)
+            {
+                var neutral = options;
+                neutral.PostOptions = Vector4.Zero;
+                neutral.Settings.X = 0f;
+                neutral.ChromaCoordinates.Z = 0f;
+                neutral.ChromaCoordinates.W = 0f;
+                neutral.RestorationOptions = Vector4.Zero;
+                UpdateConstantsIfChanged(context, _referenceParamsBuffer, ref neutral, ref _cachedReferenceParams, ref _referenceParamsValid);
+                context.PixelShader.SetConstantBuffer(0, _referenceParamsBuffer);
+                context.OutputMerger.SetTargets(_gainReferenceRtv);
+                context.Rasterizer.SetViewport(0, 0, _sourceWidth, _sourceHeight);
+                context.PixelShader.Set(_convertShader);
+                context.PixelShader.SetShaderResource(0, _uploadViews[_uploadIndex]);
+                context.Draw(3, 0);
+                context.PixelShader.SetShaderResource(0, null);
+                context.PixelShader.SetConstantBuffer(0, _paramsBuffer);
+            }
             // Étape 1 : décodage YUY2/NV12/UYVY en RGB, une fois par pixel.
             context.OutputMerger.SetTargets(_convertedRtv);
             context.Rasterizer.SetViewport(0, 0, _sourceWidth, _sourceHeight);
@@ -1470,9 +2164,19 @@ namespace Broadcaster
             context.Draw(3, 0);
             context.PixelShader.SetShaderResource(0, null);
 
+            ShaderResourceView nativeRgb = _convertedSrv;
+            if (UseRestoration)
+            {
+                context.OutputMerger.SetTargets(_restoreRtv);
+                context.PixelShader.Set(_restoreShader);
+                context.PixelShader.SetShaderResource(1, _convertedSrv);
+                context.Draw(3, 0);
+                context.PixelShader.SetShaderResource(1, null);
+                nativeRgb = _restoreSrv;
+            }
             // Passe AA facultative, avant le sharpen. Lorsque la netteté est
             // coupée et qu'il n'y a pas de redimensionnement, AA -> backbuffer.
-            bool aaDirect = !_canGenerateFrames && _antiAliasingMode != "Off" && noSharpen && _debandAmount == 0f &&
+            bool aaDirect = _superScaleMode == 0 && !FullPipelineDiagnostic && !_canGenerateFrames && _antiAliasingMode != "Off" && noSharpen && _debandAmount == 0f && _reconstructionLevel == 0 &&
                             _sourceWidth == _surfaceWidth && _sourceHeight == _surfaceHeight &&
                             Math.Abs(_displayPixelAspect - 1.0) < 0.0001;
             if (_antiAliasingMode == "FXAA")
@@ -1480,7 +2184,7 @@ namespace Broadcaster
                 context.OutputMerger.SetTargets(aaDirect ? _rtv : _aaRtv);
                 context.Rasterizer.SetViewport(0, 0, _sourceWidth, _sourceHeight);
                 context.PixelShader.Set(_fxaaShader);
-                context.PixelShader.SetShaderResource(1, _convertedSrv);
+                context.PixelShader.SetShaderResource(1, nativeRgb);
                 context.Draw(3, 0);
                 context.PixelShader.SetShaderResource(1, null);
             }
@@ -1490,7 +2194,7 @@ namespace Broadcaster
                 context.OutputMerger.SetTargets(_edgeRtv);
                 context.Rasterizer.SetViewport(0, 0, _sourceWidth, _sourceHeight);
                 context.PixelShader.Set(_smaaEdgeShader);
-                context.PixelShader.SetShaderResource(1, _convertedSrv);
+                context.PixelShader.SetShaderResource(1, nativeRgb);
                 context.Draw(3, 0);
                 context.PixelShader.SetShaderResource(1, null);
 
@@ -1503,7 +2207,7 @@ namespace Broadcaster
 
                 context.OutputMerger.SetTargets(aaDirect ? _rtv : _aaRtv);
                 context.PixelShader.Set(_smaaBlendShader);
-                context.PixelShader.SetShaderResource(1, _convertedSrv);
+                context.PixelShader.SetShaderResource(1, nativeRgb);
                 context.PixelShader.SetShaderResource(3, _weightSrv);
                 context.Draw(3, 0);
                 context.PixelShader.SetShaderResource(1, null);
@@ -1511,31 +2215,81 @@ namespace Broadcaster
             }
             if (aaDirect)
             {
+                if (_lastRenderPathKind != 1)
+                {
+                    _lastRenderPath = "conversion + " + (UseRestoration ? "restauration + " : "") + _antiAliasingMode + " directe";
+                    _lastRenderPathKind = 1;
+                }
                 _swapChain.Present(_previewVsync ? 1 : 0, PresentFlags.None);
                 return 1;
             }
 
             // Dernière passe : échantillonnage/affichage, sharpen facultatif.
             // Si AA est activé, on traite la texture AA et non l'entrée brute.
-            context.OutputMerger.SetTargets(adaptiveSharp ? _adaptiveRtv : _rtv);
-            if (adaptiveSharp)
+            RenderTargetView finalTarget = FullPipelineDiagnostic ? _comparisonRtv : _rtv;
+            if (FullPipelineDiagnostic && ((_presentationX <= 0.5f && _presentationY <= 0.5f) || adaptiveSharp))
+                context.ClearRenderTargetView(finalTarget, new SharpDX.Mathematics.Interop.RawColor4(0,0,0,1));
+            if (_superScaleMode > 0)
+            {
+                var superOptions = options;
+                superOptions.PostOptions.Z = _superScaleMode;
+                UpdateConstantsIfChanged(context, _superParamsBuffer, ref superOptions, ref _cachedSuperParams, ref _superParamsValid);
+                context.PixelShader.SetConstantBuffer(0, _superParamsBuffer);
+                context.OutputMerger.SetTargets(_superRtv);
+                context.Rasterizer.SetViewport(0,0,_superWidth,_superHeight);
+                context.PixelShader.Set(_superReconstructShader);
+                context.PixelShader.SetShaderResource(1,_antiAliasingMode == "Off" ? nativeRgb : _aaSrv);
+                context.Draw(3,0);
+                context.PixelShader.SetShaderResource(1,null);
+                context.PixelShader.SetConstantBuffer(0, _paramsBuffer);
+                context.OutputMerger.SetTargets(finalTarget);
+                SetPresentationViewport(context,finalTarget);
+                context.PixelShader.Set(_superResolveShader);
+                context.PixelShader.SetShaderResource(9,_superSrv);
+                context.Draw(3,0);
+                context.PixelShader.SetShaderResource(9,null);
+            }
+            else
+            {
+            context.OutputMerger.SetTargets(adaptiveSharp ? _adaptiveRtv : finalTarget);
+            if (adaptiveSharp && _presentationX <= 0.5f && _presentationY <= 0.5f)
                 context.ClearRenderTargetView(_adaptiveRtv,
                     new SharpDX.Mathematics.Interop.RawColor4(0, 0, 0, 1));
-            SetPresentationViewport(context);
+            SetPresentationViewport(context, adaptiveSharp ? _adaptiveRtv : finalTarget);
             context.PixelShader.Set(_pixelShader);
-            context.PixelShader.SetShaderResource(1, _antiAliasingMode == "Off" ? _convertedSrv : _aaSrv);
+            context.PixelShader.SetShaderResource(1, _antiAliasingMode == "Off" ? nativeRgb : _aaSrv);
             context.Draw(3, 0);
             context.PixelShader.SetShaderResource(1, null);
             if (adaptiveSharp)
             {
                 // Upscale is complete; now sample at final display resolution.
                 // Unbind the intermediate RTV before using it as a texture.
-                context.OutputMerger.SetTargets(_rtv);
+                context.OutputMerger.SetTargets(finalTarget);
                 context.Rasterizer.SetViewport(0, 0, _surfaceWidth, _surfaceHeight);
                 context.PixelShader.Set(_adaptiveSharpShader);
                 context.PixelShader.SetShaderResource(6, _adaptiveSrv);
                 context.Draw(3, 0);
                 context.PixelShader.SetShaderResource(6, null);
+            }
+            }
+            if (FullPipelineDiagnostic)
+            {
+                context.OutputMerger.SetTargets(_rtv);
+                SetPresentationViewport(context, _rtv);
+                context.PixelShader.Set(_comparisonShader);
+                context.PixelShader.SetShaderResource(0, _uploadViews[_uploadIndex]);
+                context.PixelShader.SetShaderResource(7, _comparisonSrv);
+                if (NeedsDiagnosticReference) context.PixelShader.SetShaderResource(8, _gainReferenceSrv);
+                context.Draw(3,0);
+                if (NeedsDiagnosticReference) context.PixelShader.SetShaderResource(8,null);
+                context.PixelShader.SetShaderResource(0,null);
+                context.PixelShader.SetShaderResource(7,null);
+            }
+            int pathKind = adaptiveSharp ? 3 : 2;
+            if (_lastRenderPathKind != pathKind)
+            {
+                _lastRenderPath = "conversion" + (UseRestoration ? (_chromaMode == 5 ? " + Repair Y/chroma" : " + restauration") : "") + (_antiAliasingMode != "Off" ? " + " + _antiAliasingMode : "") + (_superScaleMode > 0 ? " + super " + _superWidth + "x" + _superHeight + " + resolve" : " + final") + (adaptiveSharp ? " + netteté adaptative" : "") + (AmplifyPostProcess ? " + amplification x" + PostProcessGain : FullPipelineDiagnostic ? " + diagnostic " + _chromaDebugView : "");
+                _lastRenderPathKind = pathKind;
             }
             return PresentWithOptionalInterpolation();
         }
@@ -1792,10 +2546,24 @@ namespace Broadcaster
             _rtv?.Dispose(); _rtv = null;
             ReleaseInterpolationTargets();
             ReleaseAdaptiveSharpTarget();
+            ReleaseComparisonTarget();
+            _superSrv?.Dispose(); _superSrv = null;
+            _superRtv?.Dispose(); _superRtv = null;
+            _superTexture?.Dispose(); _superTexture = null;
+            _superReconstructShader?.Dispose(); _superReconstructShader = null;
+            _superResolveShader?.Dispose(); _superResolveShader = null;
             _adaptiveSharpShader?.Dispose(); _adaptiveSharpShader = null;
+            _comparisonShader?.Dispose(); _comparisonShader = null;
             _interpShader?.Dispose(); _interpShader = null;
             _interpCopyShader?.Dispose(); _interpCopyShader = null;
             _interpParamsBuffer?.Dispose(); _interpParamsBuffer = null;
+            _restoreRtv?.Dispose(); _restoreRtv = null;
+            _restoreSrv?.Dispose(); _restoreSrv = null;
+            _restoreTexture?.Dispose(); _restoreTexture = null;
+            _restoreShader?.Dispose(); _restoreShader = null;
+            _gainReferenceSrv?.Dispose(); _gainReferenceSrv = null;
+            _gainReferenceRtv?.Dispose(); _gainReferenceRtv = null;
+            _gainReferenceTexture?.Dispose(); _gainReferenceTexture = null;
             _convertedRtv?.Dispose(); _convertedRtv = null;
             _convertedSrv?.Dispose(); _convertedSrv = null;
             _convertedTexture?.Dispose(); _convertedTexture = null;
@@ -1820,6 +2588,9 @@ namespace Broadcaster
             }
             _sampler?.Dispose(); _sampler = null;
             _paramsBuffer?.Dispose(); _paramsBuffer = null;
+            _superParamsBuffer?.Dispose(); _superParamsBuffer = null;
+            _referenceParamsBuffer?.Dispose(); _referenceParamsBuffer = null;
+            _paramsValid = _superParamsValid = _referenceParamsValid = false;
             _pixelShader?.Dispose(); _pixelShader = null;
             _vertexShader?.Dispose(); _vertexShader = null;
             _swapChain?.Dispose(); _swapChain = null;

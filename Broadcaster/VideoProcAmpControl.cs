@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Runtime.InteropServices;
 using SharpDX.MediaFoundation;
 
@@ -37,6 +37,16 @@ namespace Broadcaster
         public int Step;
         public int Default;
         public VideoProcAmpFlags Flags;
+        public string Signature => $"{Min}:{Max}:{Step}:{Default}";
+        public int Snap(int value)
+        {
+            long bounded = Math.Max((long)Min, Math.Min((long)Max, value));
+            long step = Math.Max(1L, Step);
+            long offset = bounded - Min;
+            long index = Math.Min(((long)Max - Min) / step, (offset + step / 2) / step);
+            return (int)(Min + index * step);
+        }
+        public int SafeDefault => Snap(Default >= Min && Default <= Max ? Default : (int)(Min + ((long)Max - Min) / 2));
     }
 
     /// <summary>
@@ -107,7 +117,7 @@ namespace Broadcaster
         {
             range = default;
             int hr = _procAmp.GetRange(property, out int min, out int max, out int step, out int def, out var flags);
-            if (hr < 0) return false;
+            if (hr < 0 || min > max || (flags & VideoProcAmpFlags.Manual) == 0) return false;
 
             range = new VideoProcAmpRange { Min = min, Max = max, Step = step, Default = def, Flags = flags };
             return true;

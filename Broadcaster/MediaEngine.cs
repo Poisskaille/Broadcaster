@@ -283,74 +283,48 @@ namespace Broadcaster
             if (_videoProcAmp == null || string.IsNullOrEmpty(ActiveVideoSymbolicLink))
                 return null;
 
-            // Never manufacture an all-zero hardware profile when a ProcAmp read
-            // failed. Zero is NOT the neutral contrast/saturation on many UVC cards.
-            var snapshot = new ColorProfile();
-            if (!TryReadHardwareValue(VideoProcAmpProperty.Brightness, out var b) ||
-                !TryReadHardwareValue(VideoProcAmpProperty.Contrast, out var c) ||
-                !TryReadHardwareValue(VideoProcAmpProperty.Hue, out var h) ||
-                !TryReadHardwareValue(VideoProcAmpProperty.Saturation, out var s))
-            {
-                FrameGenerationDebugLog.Log(DebugLogFlags.CaptureSession,
-                    "ProcAmp: some hardware values are unavailable; not persisting invented zeros as factory defaults.");
-                return DeviceColorProfileStore.Load(ActiveVideoSymbolicLink);
-            }
-            snapshot.Brightness = b;
-            snapshot.Contrast = c;
-            snapshot.Hue = h;
-            snapshot.Saturation = s;
+            var snapshot = new ColorProfile { IsDefault = true };
+            foreach (var property in HardwareColorProperties)
+                if (_videoProcAmp.TryGetRange(property, out var range))
+                    snapshot.SetHardwareColor(property, range.SafeDefault, range);
             return DeviceColorProfileStore.EnsureFactoryProfileExists(ActiveVideoSymbolicLink, ActiveVideoFriendlyName, snapshot);
         }
 
-        private bool TryReadHardwareValue(VideoProcAmpProperty property, out int value)
+        private static readonly VideoProcAmpProperty[] HardwareColorProperties = {
+            VideoProcAmpProperty.Brightness, VideoProcAmpProperty.Contrast,
+            VideoProcAmpProperty.Hue, VideoProcAmpProperty.Saturation
+        };
+        private int _colorCorrectionGeneration;
+
+        public void ApplyColorCorrection(ColorProfile profile, int attemptsLeft = 3)
         {
-            value = 0;
-            if (_videoProcAmp == null) return false;
-            if (_videoProcAmp.TryGet(property, out value)) return true;
-            if (_videoProcAmp.TryGetRange(property, out var limits))
+            int generation = ++_colorCorrectionGeneration;
+            var device = _videoProcAmp;
+            if (device == null) return;
+            ApplyColorCorrectionCore(profile ?? new ColorProfile { IsDefault = true }, device, generation, attemptsLeft);
+        }
+
+        private void ApplyColorCorrectionCore(ColorProfile profile, VideoProcAmpControl device, int generation, int attemptsLeft)
+        {
+            if (!ReferenceEquals(device, _videoProcAmp) || generation != _colorCorrectionGeneration) return;
+            bool retry = false;
+            foreach (var property in HardwareColorProperties)
             {
-                value = limits.Default;
-                return true;
+                if (!device.TryGetRange(property, out var range)) continue;
+                int wanted = profile.ResolveHardwareColor(property, range);
+                if (!device.TryGet(property, out var current) || current != wanted)
+                    retry |= !device.TrySet(property, wanted);
+                if (device.TryGet(property, out var actual) && actual != wanted) retry = true;
             }
-            return false;
-        }
-
-        private void ApplyHardwareColor(VideoProcAmpProperty property, int value, bool factoryDefaults)
-        {
-            if (_videoProcAmp == null || !_videoProcAmp.TryGetRange(property, out var limits)) return;
-            // The real driver's ProcAmp default is authoritative. Old JSON files
-            // from the USB-port migration might contain bogus 0/0/0/0 snapshots.
-            int wanted = factoryDefaults ? limits.Default : Math.Max(limits.Min, Math.Min(limits.Max, value));
-            if (!_videoProcAmp.TryGet(property, out var current) || current != wanted)
-                _videoProcAmp.TrySet(property, wanted);
-        }
-
-        public void ApplyColorCorrection(ColorProfile profile, int attemptsLeft = 20)
-        {
-            if (_videoProcAmp == null || profile == null) return;
-            ApplyHardwareColor(VideoProcAmpProperty.Brightness, profile.Brightness, profile.IsDefault);
-            ApplyHardwareColor(VideoProcAmpProperty.Contrast, profile.Contrast, profile.IsDefault);
-            ApplyHardwareColor(VideoProcAmpProperty.Hue, profile.Hue, profile.IsDefault);
-            ApplyHardwareColor(VideoProcAmpProperty.Saturation, profile.Saturation, profile.IsDefault);
-
-            // Some devices do not accept settings at the first boot; retry only
-            // if a supported brightness control actually rejects the requested value.
-            if (attemptsLeft > 0 && _videoProcAmp.TryGetRange(VideoProcAmpProperty.Brightness, out var limits))
+            if (retry && attemptsLeft > 0)
             {
-                int wanted = profile.IsDefault ? limits.Default : Math.Max(limits.Min, Math.Min(limits.Max, profile.Brightness));
-                if (!_videoProcAmp.TryGet(VideoProcAmpProperty.Brightness, out var actual) || actual != wanted)
-                {
-                    var retryTimer = new System.Windows.Forms.Timer { Interval = 400 };
-                    retryTimer.Tick += (s, e) =>
-                    {
-                        retryTimer.Stop();
-                        retryTimer.Dispose();
-                        ApplyColorCorrection(profile, attemptsLeft - 1);
-                    };
-                    retryTimer.Start();
-                }
+                var timer = new System.Windows.Forms.Timer { Interval = 400 };
+                timer.Tick += (s, e) => { timer.Stop(); timer.Dispose(); ApplyColorCorrectionCore(profile, device, generation, attemptsLeft - 1); };
+                timer.Start();
             }
         }
+
+        public void CancelPendingColorCorrection() { ++_colorCorrectionGeneration; }
 
         private void StartAudioSession(AudioCaptureDeviceInfo audioCaptureDevice)
         {

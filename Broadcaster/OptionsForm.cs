@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Drawing;
 using System.Diagnostics;
 using System.Linq;
@@ -150,6 +150,10 @@ namespace Broadcaster
         {
             DropDownStyle = ComboBoxStyle.DropDownList, Width = 560
         };
+        private readonly NumericUpDown _postGainInput = new NumericUpDown
+        {
+            Minimum = 1, Maximum = AppConfig.MaxPostGain, Value = 10, Width = 90, Increment = 1
+        };
         private readonly Label _debugGpuStatus = new Label
         {
             AutoSize = true, MaximumSize = new Size(615, 0), ForeColor = Color.DimGray
@@ -182,6 +186,7 @@ namespace Broadcaster
             public readonly Label ValueLabel = new Label { AutoSize = true };
             public bool Supported;
             public int OriginalValue;
+            public VideoProcAmpRange Range;
         }
 
         private readonly ColorRow _brightnessRow = new ColorRow { Property = VideoProcAmpProperty.Brightness };
@@ -225,6 +230,15 @@ namespace Broadcaster
             Minimum = 0, Maximum = 100, TickFrequency = 10, Width = 365
         };
         private readonly Label _debandValue = new Label { AutoSize = true };
+        private readonly TrackBar _restorationTrack = new TrackBar { Minimum = 0, Maximum = 100, TickFrequency = 10, Width = 365 };
+        private readonly Label _restorationValue = new Label { AutoSize = true };
+        private readonly TrackBar _deblockTrack = new TrackBar { Minimum = 0, Maximum = 100, TickFrequency = 10, Width = 365 };
+        private readonly TrackBar _deringTrack = new TrackBar { Minimum = 0, Maximum = 100, TickFrequency = 10, Width = 365 };
+        private readonly Label _deblockValue = new Label { AutoSize = true };
+        private readonly Label _deringValue = new Label { AutoSize = true };
+        private readonly Button _repairPreset = new Button { Text = "Repair Before Enhance", AutoSize = false };
+        private readonly Button _extremePreset = new Button { Text = "Extreme", AutoSize = false };
+        private readonly Button _nv12Preset = new Button { Text = "Fidélité", AutoSize = false };
         private sealed class SourceChoice
         {
             public string Value { get; }
@@ -278,7 +292,7 @@ namespace Broadcaster
         private RadioButton[] _pageButtons;
         private SettingsPagePanel[] _pagePanels;
 
-        private readonly ComboBox _themeCombo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 285 };
+        private readonly ComboBox _themeCombo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 325, MaxDropDownItems = 12 };
         private readonly OptionsThemeStyler _themeStyler = new OptionsThemeStyler();
         private string SelectedTheme => _themeCombo.SelectedIndex >= 0 && _themeCombo.SelectedIndex < OptionsThemeStyler.ThemeIds.Length
             ? OptionsThemeStyler.ThemeIds[_themeCombo.SelectedIndex] : "Light";
@@ -339,7 +353,11 @@ namespace Broadcaster
             _debugLogCaptureCheck.Checked = _initialConfig.DebugLogCaptureSession;
             _debugLogFrameGenCheck.Checked = _initialConfig.DebugLogFrameGeneration;
             _debugLogDiscordCheck.Checked = _initialConfig.DebugLogDiscordPresence;
-            _chromaDebugCombo.SelectedIndex = Math.Max(0, Math.Min(2, _initialConfig.DebugChromaView));
+            int diagnostic = Math.Max(0, Math.Min(AppConfig.MaxVideoDiagnostic, _initialConfig.DebugChromaView));
+            _postGainInput.Value = AppConfig.ClampPostGain(diagnostic >= AppConfig.PostGainMode
+                ? diagnostic - AppConfig.PostGainMode + 1 : _initialConfig.DebugPostGain);
+            _chromaDebugCombo.SelectedIndex = Math.Min(AppConfig.PostGainMode, diagnostic);
+            _postGainInput.Enabled = diagnostic >= AppConfig.PostGainMode;
             Localization.TranslateControls(this);
             _themeStyler.Apply(this, SelectedTheme);
             Shown += (s, e) => _themeStyler.Apply(this, SelectedTheme);
@@ -404,14 +422,23 @@ namespace Broadcaster
 
         private void BuildLayout()
         {
-            _pageButtons = new[] { _generalTabButton, _videoTabButton, _extrasTabButton, _discordTabButton, _debugTabButton, _customTabButton };
-            _pagePanels = new[] { _generalPage, _videoPage, _extrasPage, _discordPage, _debugPage, _customPage };
+            _pageButtons = new[] { _generalTabButton, _videoTabButton, _extrasTabButton, _discordTabButton, _customTabButton, _debugTabButton };
+            _pagePanels = new[] { _generalPage, _videoPage, _extrasPage, _discordPage, _customPage, _debugPage };
 
             int x = 0;
             for (int i = 0; i < _pageButtons.Length; i++)
             {
                 var button = _pageButtons[i];
-                button.Location = new Point(x, 8);
+                if (button == _debugTabButton)
+                {
+                    button.Location = new Point(_tabStrip.ClientSize.Width - button.Width, 8);
+                    button.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+                }
+                else
+                {
+                    button.Location = new Point(x, 8);
+                    button.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+                }
                 button.FlatStyle = FlatStyle.Flat;
                 button.Margin = new Padding(0);
                 button.Padding = new Padding(0);
@@ -461,7 +488,7 @@ namespace Broadcaster
             for (int i = 0; i < _pagePanels.Length; i++)
             {
                 bool selected = i == index;
-                if (_pagePanels[i].Visible != selected) _pagePanels[i].Visible = selected;
+                _pagePanels[i].Visible = selected;
                 if (_pageButtons[i].Checked != selected) _pageButtons[i].Checked = selected;
             }
         }
@@ -474,7 +501,8 @@ namespace Broadcaster
             _themeCombo.Items.AddRange(new object[] {
                 Localization.T("Windows clair"), Localization.T("Windows sombre"), "Broadcaster",
                 Localization.T("Graphite"), Localization.T("Bleu nuit"), Localization.T("Gris ardoise clair"),
-                Localization.T("Sable"), Localization.T("Vert forêt"), "Windows XP (Luna)" });
+                Localization.T("Sable"), Localization.T("Vert forêt"), "Windows XP (Luna)",
+                "The Legend of Zelda", "Cyberpunk 2077", "Minecraft", "Elden Ring", "DOOM", "Halo", "Portal", "Red Dead Redemption 2", "Monster Hunter", "Skyrim" });
             string saved = OptionsThemeStyler.Normalize(_initialConfig.OptionsTheme);
             _themeCombo.SelectedIndex = Math.Max(0, Array.IndexOf(OptionsThemeStyler.ThemeIds, saved));
             var info = new Label
@@ -525,28 +553,48 @@ namespace Broadcaster
             {
                 Localization.T("Désactivé — rendu normal"),
                 Localization.T("Comparaison A/B — gauche Standard / droite Guidé (même image)"),
-                Localization.T("Différences amplifiées ×8 — noir = identique, clair = différent")
+                Localization.T("Différences amplifiées ×8 — noir = identique, clair = différent"),
+                "A/B pipeline complet — gauche référence / droite profil actif",
+                "Différence pipeline complet ×8 — noir = identique",
+                "A/B zoom ×2 — même zone centrale (référence / traité)",
+                "TEST DX11 — écran rouge forcé",
+                "TEST DX11 — négatif",
+                "TEST DX11 — flou fort (81 échantillons)",
+                "Différence pipeline complet ×32",
+                "TEST DX11 — niveaux de gris",
+                "Amplification du rendu traité ×1 à ×500 (expérimental)"
             });
             var chromaDebugTitle = new Label
             {
-                Text = "Diagnostic de reconstruction NV12 / P010 (actif après Appliquer) :",
+                Text = "Diagnostic vidéo (actif après Appliquer) :",
                 AutoSize = true, Location = new Point(15, 290)
             };
             _chromaDebugCombo.Location = new Point(35, 316);
             var chromaDebugInfo = new Label
             {
-                Text = "Mode diagnostic uniquement : désactive les autres filtres GPU et l'interpolation temporairement. " +
-                    "N'affecte pas le mode de capture et ne nécessite pas les logs. " +
-                    "Sans NV12/P010, le diagnostic est inactif.",
+                Text = "Chroma seul : autres filtres désactivés (NV12/P010). Pipeline complet : garde le profil GPU actif, compare la même image à la conversion standard + bilinéaire. Tous les diagnostics coupent temporairement l'interpolation.",
                 AutoSize = true, MaximumSize = new Size(610, 0),
                 ForeColor = Color.DimGray, Location = new Point(35, 351)
             };
+            var postGainLabel = new Label { Text = "Multiplicateur (×) :", AutoSize = true, Location = new Point(35, 415) };
+            _postGainInput.Location = new Point(190, 411);
+            var postGainHint = new Label
+            {
+                Text = "×1 = rendu traité normal. ×500 = différence signée fortement amplifiée. Peut saturer les couleurs ; réservé aux tests.",
+                AutoSize = true, MaximumSize = new Size(610, 0), ForeColor = Color.DimGray,
+                Location = new Point(35, 445)
+            };
+            _chromaDebugCombo.SelectedIndexChanged += (s, e) =>
+                _postGainInput.Enabled = _chromaDebugCombo.SelectedIndex == AppConfig.PostGainMode;
+            page.Controls.Add(postGainLabel);
+            page.Controls.Add(_postGainInput);
+            page.Controls.Add(postGainHint);
             var gpuStatusTitle = new Label
             {
                 Text = "Pipeline vidéo réellement actif :",
-                AutoSize = true, Location = new Point(15, 410)
+                AutoSize = true, Location = new Point(15, 505)
             };
-            _debugGpuStatus.Location = new Point(35, 438);
+            _debugGpuStatus.Location = new Point(35, 533);
             UpdateGpuDebugStatus();
             page.Controls.Add(chromaDebugTitle);
             page.Controls.Add(_chromaDebugCombo);
@@ -562,6 +610,14 @@ namespace Broadcaster
             page.Controls.Add(_debugLogsHint);
             page.Controls.Add(_openDebugFolderButton);
             page.Controls.Add(_clearDebugLogsButton);
+            var sections = CreateOptionSections(page, 10, "Journaux", "Tests vidéo", "Pipeline actif");
+            foreach (Control control in new Control[] { title, _debugLogCaptureCheck, _debugLogFrameGenCheck,
+                _debugLogDiscordCheck, _debugLogsHint, _openDebugFolderButton, _clearDebugLogsButton })
+                MoveOptionControl(control, sections[0], 0);
+            foreach (Control control in new Control[] { chromaDebugTitle, _chromaDebugCombo, chromaDebugInfo,
+                postGainLabel, _postGainInput, postGainHint }) MoveOptionControl(control, sections[1], -272);
+            MoveOptionControl(gpuStatusTitle, sections[2], -487);
+            MoveOptionControl(_debugGpuStatus, sections[2], -487);
         }
 
         private void UpdateGpuDebugStatus()
@@ -766,7 +822,7 @@ namespace Broadcaster
                 _clipFpsLabel, _clipFpsCombo, _clipQualityLabel, _clipQualityCombo,
                 _clipInfoLabel, _openClipsButton,
                 _debugOverlayCheck, _debugOverlayHint,
-                _preventSleepCheck, _interpolationLabel, _interpolationCombo, _interpolationHint
+                _preventSleepCheck
             });
             RefreshClipControls();
 
@@ -785,6 +841,16 @@ namespace Broadcaster
             page.Controls.Add(_updateStatusLabel);
             page.Controls.Add(_openScreenshotsButton);
 
+            var sections = CreateOptionSections(page, 10, "Application", "Clips / captures", "Performances");
+            foreach (Control control in new Control[] { _autoReloadCheck, _keyBindingsButton, _checkUpdateButton,
+                _installUpdateButton, _updateStatusLabel }) MoveOptionControl(control, sections[0], 0);
+            foreach (Control control in new Control[] { _enableClipsCheck, _clipDurationLabel, _clipDurationInput,
+                _clipFpsLabel, _clipFpsCombo, _clipQualityLabel, _clipQualityCombo, _clipInfoLabel, _openClipsButton })
+                MoveOptionControl(control, sections[1], -195);
+            _openScreenshotsButton.Location = new Point(15, 250);
+            MoveOptionControl(_openScreenshotsButton, sections[1], 0);
+            foreach (Control control in new Control[] { _debugOverlayCheck, _debugOverlayHint, _preventSleepCheck })
+                MoveOptionControl(control, sections[2], -430);
             RefreshBackgroundPreview();
         }
 
@@ -1018,6 +1084,52 @@ namespace Broadcaster
             });
         }
 
+        // Each section owns its controls for its entire lifetime. Switching sections
+        // only changes visibility: no capture restart, no profile save/reload.
+        private Panel[] CreateOptionSections(Panel parent, int top, params string[] captions)
+        {
+            parent.AutoScroll = false;
+            parent.AutoScrollMinSize = Size.Empty;
+            var strip = new Panel { Location = new Point(12, top), Size = new Size(650, 32),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
+            var host = new Panel { Location = new Point(0, top + 36),
+                Size = new Size(parent.ClientSize.Width, Math.Max(1, parent.ClientSize.Height - top - 36)),
+                Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right };
+            var sections = new Panel[captions.Length];
+            var buttons = new RadioButton[captions.Length];
+            int width = (650 - (captions.Length - 1) * 4) / captions.Length;
+            for (int i = 0; i < captions.Length; i++)
+            {
+                var section = new SettingsPagePanel { Dock = DockStyle.Fill, Visible = false };
+                sections[i] = section;
+                host.Controls.Add(section);
+                var button = new RadioButton { Appearance = Appearance.Button, Text = captions[i],
+                    AutoSize = false, Size = new Size(width, 28), Location = new Point(i * (width + 4), 0),
+                    TextAlign = ContentAlignment.MiddleCenter, FlatStyle = FlatStyle.Flat };
+                buttons[i] = button;
+                strip.Controls.Add(button);
+                int index = i;
+                button.CheckedChanged += (sender, args) =>
+                {
+                    if (!button.Checked) return;
+                    for (int j = 0; j < sections.Length; j++) sections[j].Visible = j == index;
+                    sections[index].BringToFront();
+                };
+            }
+            parent.Controls.Add(host);
+            parent.Controls.Add(strip);
+            buttons[0].Checked = true;
+            return sections;
+        }
+
+        private static void MoveOptionControl(Control control, Panel destination, int offsetY)
+        {
+            // Controls are created before theming; preserve their configuration and bindings.
+            var location = control.Location;
+            destination.Controls.Add(control);
+            control.Location = new Point(location.X, location.Y + offsetY);
+        }
+
         private void BuildVideoTab(Panel page)
         {
             var profileLabel = new Label { Text = "Profil :", AutoSize = true, Location = new Point(15, 18) };
@@ -1026,23 +1138,29 @@ namespace Broadcaster
             _newProfileButton.Location = new Point(295, 14);
             _renameProfileButton.Location = new Point(410, 14);
 
-            _colorUnavailableLabel.Location = new Point(15, 50);
+            _colorUnavailableLabel.Location = new Point(15, 48);
 
             _renameProfileButton.Location = new Point(410, 14);
             _deleteProfileButton.Location = new Point(520, 14);
 
-            int y = 60;
-            BuildColorRow(page, _brightnessRow, "Luminosité :", ref y);
-            BuildColorRow(page, _contrastRow, "Contraste :", ref y);
-            BuildColorRow(page, _hueRow, "Teinte :", ref y);
-            BuildColorRow(page, _saturationRow, "Saturation :", ref y);
+            var sections = CreateOptionSections(page, 268, "Source HDMI", "Couleurs", "Restauration", "Contours", "Scaling / FPS");
+            var sourcePage = sections[0];
+            var colorPage = sections[1];
+            var repairPage = sections[2];
+            var edgePage = sections[3];
+            var scalingPage = sections[4];
+            int y = 15;
+            BuildColorRow(colorPage, _brightnessRow, "Luminosité :", ref y);
+            BuildColorRow(colorPage, _contrastRow, "Contraste :", ref y);
+            BuildColorRow(colorPage, _hueRow, "Teinte :", ref y);
+            BuildColorRow(colorPage, _saturationRow, "Saturation :", ref y);
 
             // Global GPU effect bypass: the underlying effects remain configured.
             // It does not stop D3D11/YUV conversion or change the capture format.
             var masterGpuGroup = new GroupBox
             {
                 Text = "Post-traitement GPU",
-                Location = new Point(12, 246), Size = new Size(635, 72)
+                Location = new Point(12, 88), Size = new Size(635, 72)
             };
             _gpuEnhancementsEnabled.Location = new Point(14, 24);
             _gpuEnhancementsEnabled.CheckedChanged += (s, e) => RefreshVideoEditors();
@@ -1055,7 +1173,34 @@ namespace Broadcaster
             });
             page.Controls.Add(masterGpuGroup);
 
-            var gpuGroup = new GroupBox { Text = "Netteté / traitement DirectX 11", Location = new Point(12, 323), Size = new Size(635, 115) };
+            // Presets are global to the video profile, not to the restoration page.
+            var presetsGroup = new GroupBox
+            {
+                Text = "Presets vidéo", Location = new Point(12, 164), Size = new Size(635, 98)
+            };
+            var presetButtons = new[] { _nv12Preset, _extremePreset, _repairPreset };
+            var presetDescriptions = new[]
+            {
+                "Préserve les détails et réduit les artefacts avec une netteté modérée.",
+                "Reconstruction poussée des contours et des couleurs. Coût GPU élevé.",
+                "Nettoie le signal et les couleurs avant une netteté légère."
+            };
+            for (int i = 0; i < presetButtons.Length; i++)
+            {
+                int x = 14 + i * 205;
+                presetButtons[i].Location = new Point(x, 20);
+                presetButtons[i].Size = new Size(196, 27);
+                presetsGroup.Controls.Add(presetButtons[i]);
+                presetsGroup.Controls.Add(new Label
+                {
+                    Text = presetDescriptions[i], AutoSize = false,
+                    Location = new Point(x, 50), Size = new Size(196, 44),
+                    ForeColor = Color.DimGray, TextAlign = ContentAlignment.TopCenter
+                });
+            }
+            page.Controls.Add(presetsGroup);
+
+            var gpuGroup = new GroupBox { Text = "Netteté / traitement DirectX 11", Location = new Point(12, 12), Size = new Size(635, 115) };
             _sharpenEnabled.Location = new Point(14, 25);
             var sharpenLabel = new Label { Text = "Douceur / netteté :", AutoSize = true, Location = new Point(14, 73) };
             _sharpenAmount.Location = new Point(165, 54);
@@ -1063,11 +1208,11 @@ namespace Broadcaster
             _sharpenEnabled.CheckedChanged += (s, e) => RefreshVideoEditors();
             _sharpenAmount.ValueChanged += (s, e) => _sharpenValue.Text = _sharpenAmount.Value + " %";
             gpuGroup.Controls.AddRange(new Control[] { _sharpenEnabled, sharpenLabel, _sharpenAmount, _sharpenValue });
-            page.Controls.Add(gpuGroup);
+            edgePage.Controls.Add(gpuGroup);
 
             // Anti-aliasing écran, après conversion YUV -> RGB, avant sharpen.
             // Ce choix n'affecte PAS le format ou la fréquence des samples HDMI.
-            var aaGroup = new GroupBox { Text = "Anti-aliasing DirectX 11", Location = new Point(12, 442), Size = new Size(635, 83) };
+            var aaGroup = new GroupBox { Text = "Anti-aliasing DirectX 11", Location = new Point(12, 137), Size = new Size(635, 83) };
             aaGroup.Controls.Add(new Label { Text = "Mode :", AutoSize = true, Location = new Point(14, 26) });
             _antiAliasingCombo.Location = new Point(165, 22);
             _antiAliasingCombo.Items.Add(new SourceChoice("Off", Localization.T("Désactivé")));
@@ -1079,40 +1224,62 @@ namespace Broadcaster
                 Text = "FXAA : 1 passe GPU. SMAA : plusieurs passes ; plus coûteux en 4K/120 FPS.",
                 AutoSize = true, Location = new Point(14, 56), ForeColor = Color.DimGray
             });
-            page.Controls.Add(aaGroup);
+            edgePage.Controls.Add(aaGroup);
 
             // Traitements indépendants du format natif : Standard conserve le rendu
             // actuel, Bicubic/Adaptive ne modifient que l'interpolation chromatique.
-            var cleanupGroup = new GroupBox { Text = "Nettoyage et redimensionnement (GPU)", Location = new Point(12, 530), Size = new Size(635, 226) };
+            var cleanupGroup = new GroupBox { Text = "Reconstruction chromatique / Debanding", Location = new Point(12, 169), Size = new Size(635, 140) };
             cleanupGroup.Controls.Add(new Label { Text = "Reconstruction chromatique :", AutoSize = true, Location = new Point(14, 27) });
-            _chromaCombo.Location = new Point(180, 23);
+            _chromaCombo.Location = new Point(220, 23);
+            _chromaCombo.Width = 390;
             _chromaCombo.Items.Add(new SourceChoice("Standard", Localization.T("Standard (actuel)")));
             _chromaCombo.Items.Add(new SourceChoice("Bicubic", Localization.T("Bicubique (qualité)")));
             _chromaCombo.Items.Add(new SourceChoice("Adaptive", Localization.T("Adaptatif (contours)")));
             _chromaCombo.Items.Add(new SourceChoice("LumaGuided", Localization.T("Guidé par la luminance (NV12/P010)")));
+            _chromaCombo.Items.Add(new SourceChoice("ChromaUltra", "Ultra 5×5 — reconstruction NV12/P010"));
+            _chromaCombo.Items.Add(new SourceChoice("ChromaRepair", "Repair — NV12/P010 sans extrapolation"));
             cleanupGroup.Controls.Add(_chromaCombo);
             cleanupGroup.Controls.Add(new Label
             {
                 Text = "Guide luminance : limite le débordement des couleurs sur les bords NV12 ; coût GPU supérieur.",
-                AutoSize = true, Location = new Point(14, 55), MaximumSize = new Size(600, 0), ForeColor = Color.DimGray
+                AutoSize = true, Location = new Point(14, 49), MaximumSize = new Size(600, 0), ForeColor = Color.DimGray
             });
-            _debandEnabled.Location = new Point(14, 94);
+            _debandEnabled.Location = new Point(14, 80);
             _debandEnabled.CheckedChanged += (s, e) => RefreshVideoEditors();
             cleanupGroup.Controls.Add(_debandEnabled);
-            cleanupGroup.Controls.Add(new Label { Text = "Intensité :", AutoSize = true, Location = new Point(14, 146) });
-            _debandStrength.Location = new Point(165, 126);
+            cleanupGroup.Controls.Add(new Label { Text = "Intensité :", AutoSize = true, Location = new Point(14, 112) });
+            _debandStrength.Location = new Point(165, 96);
             _debandStrength.ValueChanged += (s, e) => _debandValue.Text = _debandStrength.Value + " %";
-            _debandValue.Location = new Point(555, 146);
+            _debandValue.Location = new Point(555, 112);
             cleanupGroup.Controls.AddRange(new Control[] { _debandStrength, _debandValue });
-            cleanupGroup.Controls.Add(new Label { Text = "Upscaling (image agrandie) :", AutoSize = true, Location = new Point(14, 185) });
-            _upscalingCombo.Location = new Point(220, 180);
+            var scalingGroup = new GroupBox { Text = "Super Resolution / Scaling GPU", Location = new Point(12, 12), Size = new Size(635, 140) };
+            scalingGroup.Controls.Add(new Label { Text = "Algorithme de redimensionnement :", AutoSize = true, Location = new Point(14, 25) });
+            _upscalingCombo.Location = new Point(14, 52);
+            _upscalingCombo.Width = 590;
             _upscalingCombo.Items.Add(new SourceChoice("Bilinear", "Bilinéaire (rapide / ancien rendu)"));
             _upscalingCombo.Items.Add(new SourceChoice("CatmullRom", "Catmull-Rom (qualité / anti-halos)"));
             _upscalingCombo.Items.Add(new SourceChoice("AdaptiveSharp", Localization.T("Catmull-Rom + netteté adaptative (RCAS-like)")));
-            cleanupGroup.Controls.Add(_upscalingCombo);
-            page.Controls.Add(cleanupGroup);
+            _upscalingCombo.Items.Add(new SourceChoice("EdgeDirected", "Contours adaptatifs — reconstruction spatiale"));
+            _upscalingCombo.Items.Add(new SourceChoice("ReconstructionUltra", "Ultra — reconstruction même en 1080p natif"));
+            _upscalingCombo.Items.Add(new SourceChoice("ReconstructionExtreme", "Extreme — contours et détails (GPU lourd)"));
+            _upscalingCombo.Items.Add(new SourceChoice("SuperCatmull2", "Super Resolution — Catmull-Rom x2"));
+            _upscalingCombo.Items.Add(new SourceChoice("SuperEdge133", "Super Resolution — contours x1.33"));
+            _upscalingCombo.Items.Add(new SourceChoice("SuperEdge2", "Super Resolution — contours x2"));
+            _upscalingCombo.Items.Add(new SourceChoice("SuperLanczos2", "Super Resolution — Lanczos2 x2"));
+            scalingGroup.Controls.Add(_upscalingCombo);
+            scalingGroup.Controls.Add(new Label { Text = "Super Resolution : reconstruction interne x1.33 ou x2, puis adaptation à l’écran. Fonctionne aussi en 1080p natif. Algorithmes Broadcaster, pas le logiciel Lossless Scaling / LS1.", AutoSize = true, MaximumSize = new Size(595, 0), Location = new Point(14, 86), ForeColor = Color.DimGray });
+            scalingPage.Controls.Add(scalingGroup);
+            colorPage.Controls.Add(cleanupGroup);
 
-            var sourceGroup = new GroupBox { Text = "Qualité de la source HDMI", Location = new Point(12, 762), Size = new Size(635, 162) };
+            var fpsGroup = new GroupBox { Text = "Génération d’images / fluidité", Location = new Point(12, 158), Size = new Size(635, 145) };
+            _interpolationLabel.Location = new Point(14, 25);
+            _interpolationCombo.Location = new Point(255, 21);
+            _interpolationHint.Location = new Point(14, 60);
+            _interpolationHint.MaximumSize = new Size(595, 0);
+            fpsGroup.Controls.AddRange(new Control[] { _interpolationLabel, _interpolationCombo, _interpolationHint });
+            scalingPage.Controls.Add(fpsGroup);
+
+            var sourceGroup = new GroupBox { Text = "Qualité de la source HDMI", Location = new Point(12, 12), Size = new Size(635, 240) };
             AddChoices(_sourceFormatCombo, "Auto", "YUY2", "UYVY", "NV12", "RGB32", "P010", "MJPEG", "H264", "HEVC");
             AddChoices(_yuvMatrixCombo, "Auto", "BT.709", "BT.601");
             AddChoices(_yuvRangeCombo, "Auto", "Limited", "Full");
@@ -1130,8 +1297,65 @@ namespace Broadcaster
             _sourceFormatStatus.Location = new Point(14, 119);
             UpdateActiveVideoStatus();
             sourceGroup.Controls.Add(_sourceFormatStatus);
-            page.Controls.Add(sourceGroup);
-            page.AutoScrollMinSize = new Size(0, 950);
+            sourcePage.Controls.Add(sourceGroup);
+            var restorationGroup = new GroupBox { Text = "Restauration vidéo (GPU) — V17", Location = new Point(12, 12), Size = new Size(635, 225) };
+            restorationGroup.Controls.Add(new Label { Text = "Réduction du bruit (0 = désactivé)", AutoSize = true, Location = new Point(14, 25) });
+            _restorationTrack.Location = new Point(14, 47);
+            _restorationValue.Location = new Point(395, 62);
+            _restorationTrack.ValueChanged += (s,e) => _restorationValue.Text = _restorationTrack.Value + " %";
+            restorationGroup.Controls.Add(new Label { Text = "Deblocking adaptatif — réduction des blocs", AutoSize = true, Location = new Point(14, 92) });
+            _deblockTrack.Location = new Point(14, 111);
+            _deblockValue.Location = new Point(395, 126);
+            _deblockTrack.ValueChanged += (s,e) => _deblockValue.Text = _deblockTrack.Value + " %";
+            restorationGroup.Controls.Add(new Label { Text = "Deringing — réduction des halos faibles", AutoSize = true, Location = new Point(14, 158) });
+            _deringTrack.Location = new Point(14, 177);
+            _deringValue.Location = new Point(395, 192);
+            _deringTrack.ValueChanged += (s,e) => _deringValue.Text = _deringTrack.Value + " %";
+            _nv12Preset.Click += (s,e) =>
+            {
+                _gpuEnhancementsEnabled.Checked = true;
+                SelectChoice(_chromaCombo, "LumaGuided");
+                SelectChoice(_antiAliasingCombo, "Off");
+                SelectChoice(_upscalingCombo, "EdgeDirected");
+                _restorationTrack.Value = 35;
+                _deblockTrack.Value = 55;
+                _deringTrack.Value = 40;
+                _debandEnabled.Checked = false;
+                _sharpenEnabled.Checked = true;
+                _sharpenAmount.Value = 15;
+                RefreshVideoEditors();
+            };
+            _extremePreset.Click += (s,e) =>
+            {
+                _gpuEnhancementsEnabled.Checked = true;
+                SelectChoice(_chromaCombo, "ChromaUltra");
+                SelectChoice(_antiAliasingCombo, "Off");
+                SelectChoice(_upscalingCombo, "ReconstructionExtreme");
+                _restorationTrack.Value = 10;
+                _deblockTrack.Value = 15;
+                _deringTrack.Value = 10;
+                _debandEnabled.Checked = false;
+                _sharpenEnabled.Checked = false;
+                _sharpenAmount.Value = 0;
+                RefreshVideoEditors();
+            };
+            _repairPreset.Click += (s,e) =>
+            {
+                _gpuEnhancementsEnabled.Checked = true;
+                SelectChoice(_chromaCombo, "ChromaRepair");
+                SelectChoice(_antiAliasingCombo, "Off");
+                SelectChoice(_upscalingCombo, "CatmullRom");
+                _restorationTrack.Value = 40;
+                _deblockTrack.Value = 30;
+                _deringTrack.Value = 35;
+                _debandEnabled.Checked = false;
+                _sharpenEnabled.Checked = true;
+                _sharpenAmount.Value = 12;
+                RefreshVideoEditors();
+            };
+            restorationGroup.Controls.AddRange(new Control[] { _restorationTrack, _restorationValue,
+                _deblockTrack, _deblockValue, _deringTrack, _deringValue });
+            repairPage.Controls.Add(restorationGroup);
 
             page.Controls.Add(profileLabel);
             page.Controls.Add(_profileCombo);
@@ -1182,15 +1406,15 @@ namespace Broadcaster
             row.Track.ValueChanged += (s, e) =>
             {
                 row.ValueLabel.Text = row.Track.Value.ToString();
-                if (row.Supported)
-                    _captureSession?.VideoProcAmp?.TrySet(row.Property, row.Track.Value);
+                if (row.Supported && row.Track.Enabled && !_updatingVideoUi)
+                    _captureSession?.VideoProcAmp?.TrySet(row.Property, row.Range.Snap(row.Track.Value));
             };
 
             page.Controls.Add(label);
             page.Controls.Add(row.Track);
             page.Controls.Add(row.ValueLabel);
 
-            y += 45;
+            y += 38;
         }
 
         private void PopulateColorTab()
@@ -1225,7 +1449,10 @@ namespace Broadcaster
             }
 
             if (_colorTabAvailable)
+            {
+                _captureSession.CancelPendingColorCorrection();
                 SetupRowsRanges();
+            }
             else
             {
                 foreach (var row in new[] { _brightnessRow, _contrastRow, _hueRow, _saturationRow })
@@ -1236,12 +1463,14 @@ namespace Broadcaster
                 }
             }
 
-            _profileSet = DeviceColorProfileStore.Load(deviceLink)
-                ?? (isRunningOnSelectedDevice ? _captureSession.EnsureFactoryColorProfile() : null)
+            _profileSet = (isRunningOnSelectedDevice ? _captureSession.EnsureFactoryColorProfile() : null)
+                ?? DeviceColorProfileStore.Load(deviceLink)
                 ?? DeviceColorProfileStore.EnsureFactoryProfileExists(
                     deviceLink, ProfileDeviceName, new ColorProfile());
 
+            _previousProfileIndex = -1;
             _profileCombo.Items.Clear();
+            if (_profileSet == null) return;
             foreach (var profile in _profileSet.Profiles)
                 _profileCombo.Items.Add(profile.IsDefault ? Localization.T("Par défaut") : profile.Name);
 
@@ -1270,31 +1499,32 @@ namespace Broadcaster
                 return;
             }
 
-            row.Supported = true;
+            row.Supported = false;
+            row.Range = range;
             row.Track.Minimum = range.Min;
             row.Track.Maximum = range.Max;
             row.Track.TickFrequency = Math.Max(1, (range.Max - range.Min) / 10);
 
             // Snapshot de la valeur RÉELLEMENT présente sur le matériel à l'ouverture,
             // pour pouvoir tout restaurer si l'utilisateur annule.
-            row.OriginalValue = procAmp.TryGet(row.Property, out var current) ? current : range.Default;
+            row.OriginalValue = procAmp.TryGet(row.Property, out var current) && current >= range.Min && current <= range.Max ? current : range.SafeDefault;
+            row.Supported = true;
         }
 
         private void ApplySelectedProfileToUI()
         {
-            if (_profileSet == null || _profileCombo.SelectedIndex < 0) return;
+            if (_profileSet == null || _profileCombo.SelectedIndex < 0 || _profileCombo.SelectedIndex >= _profileSet.Profiles.Count) return;
 
             var profile = _profileSet.Profiles[_profileCombo.SelectedIndex];
             bool editable = !profile.IsDefault;
             _renameProfileButton.Enabled = editable;
             _deleteProfileButton.Enabled = editable;
 
-            SetRowValue(_brightnessRow, profile.Brightness, editable);
-            SetRowValue(_contrastRow, profile.Contrast, editable);
-            SetRowValue(_hueRow, profile.Hue, editable);
-            SetRowValue(_saturationRow, profile.Saturation, editable);
-
             _updatingVideoUi = true;
+            SetRowValue(_brightnessRow, profile.ResolveHardwareColor(_brightnessRow.Property, _brightnessRow.Range), editable);
+            SetRowValue(_contrastRow, profile.ResolveHardwareColor(_contrastRow.Property, _contrastRow.Range), editable);
+            SetRowValue(_hueRow, profile.ResolveHardwareColor(_hueRow.Property, _hueRow.Range), editable);
+            SetRowValue(_saturationRow, profile.ResolveHardwareColor(_saturationRow.Property, _saturationRow.Range), editable);
             _gpuEnhancementsEnabled.Checked = editable && profile.GpuEnhancementsEnabled;
             _sharpenEnabled.Checked = editable && profile.SharpenEnabled;
             _sharpenAmount.Value = Clamp(profile.SharpenAmount, -100, 100);
@@ -1303,6 +1533,9 @@ namespace Broadcaster
             SelectChoice(_upscalingCombo, profile.UpscalingFilter ?? "CatmullRom");
             _debandEnabled.Checked = editable && profile.DebandEnabled;
             _debandStrength.Value = Clamp(profile.DebandStrength, 0, 100);
+            _restorationTrack.Value = Clamp(profile.RestorationStrength, 0, 100);
+            _deblockTrack.Value = Clamp(profile.DeblockStrength, 0, 100);
+            _deringTrack.Value = Clamp(profile.DeringStrength, 0, 100);
             SelectChoice(_sourceFormatCombo, profile.SourceFormat);
             SelectChoice(_yuvMatrixCombo, profile.YuvMatrix);
             SelectChoice(_yuvRangeCombo, profile.YuvRange);
@@ -1325,6 +1558,9 @@ namespace Broadcaster
             p.UpscalingFilter = SelectedChoice(_upscalingCombo);
             p.DebandEnabled = _debandEnabled.Checked;
             p.DebandStrength = _debandStrength.Value;
+            p.RestorationStrength = _restorationTrack.Value;
+            p.DeblockStrength = _deblockTrack.Value;
+            p.DeringStrength = _deringTrack.Value;
             p.SourceFormat = SelectedChoice(_sourceFormatCombo);
             p.YuvMatrix = SelectedChoice(_yuvMatrixCombo);
             p.YuvRange = SelectedChoice(_yuvRangeCombo);
@@ -1344,6 +1580,15 @@ namespace Broadcaster
             _antiAliasingCombo.Enabled = effectsEditable;
             _chromaCombo.Enabled = effectsEditable;
             _upscalingCombo.Enabled = effectsEditable;
+            _restorationTrack.Enabled = effectsEditable;
+            _deblockTrack.Enabled = effectsEditable;
+            _deringTrack.Enabled = effectsEditable;
+            _deblockValue.Text = _deblockTrack.Value + " %";
+            _deringValue.Text = _deringTrack.Value + " %";
+            _nv12Preset.Enabled = editable;
+            _extremePreset.Enabled = editable;
+            _repairPreset.Enabled = editable;
+            _restorationValue.Text = _restorationTrack.Value + " %";
             _debandEnabled.Enabled = effectsEditable;
             _debandStrength.Enabled = effectsEditable && _debandEnabled.Checked;
             _debandValue.Text = _debandStrength.Value + " %";
@@ -1522,14 +1767,24 @@ namespace Broadcaster
 
                 if (!profile.IsDefault)
                 {
-                    profile.Brightness = _brightnessRow.Track.Value;
-                    profile.Contrast = _contrastRow.Track.Value;
-                    profile.Hue = _hueRow.Track.Value;
-                    profile.Saturation = _saturationRow.Track.Value;
+                    var rows = new[] { _brightnessRow, _contrastRow, _hueRow, _saturationRow };
+                    foreach (var row in rows)
+                        if (row.Supported)
+                            profile.SetHardwareColor(row.Property, row.Range.Snap(row.Track.Value), row.Range);
+                    if (rows.All(row => row.Supported)) profile.HardwareColorsConfirmed = true;
                     DeviceColorProfileStore.SaveProfile(ProfileDeviceLink, profile);
                 }
 
                 DeviceColorProfileStore.SetActiveProfile(ProfileDeviceLink, profile.Name);
+                var savedProfile = DeviceColorProfileStore.Load(ProfileDeviceLink)?.ActiveProfile;
+                if (savedProfile == null || !string.Equals(savedProfile.Name, profile.Name, StringComparison.Ordinal) ||
+                    (!profile.IsDefault && System.Text.Json.JsonSerializer.Serialize(savedProfile) != System.Text.Json.JsonSerializer.Serialize(profile)))
+                {
+                    MessageBox.Show(this, "Le profil vidéo n’a pas été enregistré correctement. Vérifie le dossier AppData/Broadcaster/ColorProfiles.",
+                        "Broadcaster — profil GPU", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    DialogResult = DialogResult.None;
+                    return;
+                }
             }
 
             int selectedWidth, selectedHeight;
@@ -1561,7 +1816,9 @@ namespace Broadcaster
                 DebugLogCaptureSession = _debugLogCaptureCheck.Checked,
                 DebugLogFrameGeneration = _debugLogFrameGenCheck.Checked,
                 DebugLogDiscordPresence = _debugLogDiscordCheck.Checked,
-                DebugChromaView = Math.Max(0, _chromaDebugCombo.SelectedIndex),
+                DebugChromaView = _chromaDebugCombo.SelectedIndex == AppConfig.PostGainMode
+                    ? AppConfig.PostGainMode + (int)_postGainInput.Value - 1 : Math.Max(0, _chromaDebugCombo.SelectedIndex),
+                DebugPostGain = (int)_postGainInput.Value,
                 FrameInterpolation = _interpolationCombo.SelectedIndex <= 0 ? "Off" : "X" + (_interpolationCombo.SelectedIndex + 1),
                 DiscordPresence = _discordSettings.Clone(),
                 DisplayDeviceName = _orderedScreens[_screenCombo.SelectedIndex].DeviceName,
