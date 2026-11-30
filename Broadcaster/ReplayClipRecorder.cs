@@ -150,7 +150,7 @@ namespace Broadcaster
                 _captureThread = new Thread(() => CaptureLoop(generation))
                 {
                     IsBackground = true,
-                    Priority = ThreadPriority.AboveNormal,
+                    Priority = ThreadPriority.BelowNormal,
                     Name = "Broadcaster Clip - Capture Ecran"
                 };
                 _encodeThreads = new Thread[JpegWorkerCount];
@@ -312,12 +312,18 @@ namespace Broadcaster
             while (true)
             {
                 Rectangle bounds;
+                bool canCapture;
                 lock (_sync)
                 {
                     if (!_running || _captureGeneration != generation) break;
                     bounds = _captureBounds;
+                    canCapture = _pendingFrames.Count < _maxPendingFrames;
+                    if (!canCapture && bounds.Width >= 4 && bounds.Height >= 4)
+                        _droppedFrames++;
                 }
-                if (bounds.Width >= 4 && bounds.Height >= 4)
+                // Do not allocate or read back another desktop frame if JPEG
+                // workers are already saturated. Preserve live preview first.
+                if (bounds.Width >= 4 && bounds.Height >= 4 && canCapture)
                 {
                     Bitmap bitmap = null;
                     try

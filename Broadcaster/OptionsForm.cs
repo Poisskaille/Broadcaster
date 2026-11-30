@@ -8,6 +8,18 @@ namespace Broadcaster
 {
     public class OptionsForm : Form
     {
+        private sealed class SettingsPagePanel : Panel
+        {
+            public SettingsPagePanel()
+            {
+                DoubleBuffered = true;
+                AutoScroll = true;
+                Dock = DockStyle.Fill;
+                Padding = new Padding(0);
+                Margin = new Padding(0);
+            }
+        }
+
         // --- Onglet Général ---
         private readonly ComboBox _videoCombo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
         private readonly ComboBox _audioCaptureCombo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
@@ -249,6 +261,28 @@ namespace Broadcaster
         private bool _updatingVideoUi;
         private int _previousProfileIndex = -1;
 
+        private readonly Panel _tabStrip = new Panel { Location = new Point(10, 10), Size = new Size(680, 40), Margin = new Padding(0), Padding = new Padding(0) };
+        private readonly Panel _pageHost = new Panel { Location = new Point(10, 50), Size = new Size(680, 615), Margin = new Padding(0), Padding = new Padding(0) };
+        private readonly SettingsPagePanel _generalPage = new SettingsPagePanel { AutoScroll = false };
+        private readonly SettingsPagePanel _videoPage = new SettingsPagePanel();
+        private readonly SettingsPagePanel _extrasPage = new SettingsPagePanel();
+        private readonly SettingsPagePanel _discordPage = new SettingsPagePanel();
+        private readonly SettingsPagePanel _debugPage = new SettingsPagePanel();
+        private readonly SettingsPagePanel _customPage = new SettingsPagePanel();
+        private readonly RadioButton _generalTabButton = new RadioButton { Appearance = Appearance.Button, Text = "Général", AutoSize = false, Width = 74, Height = 26, TextAlign = ContentAlignment.MiddleCenter };
+        private readonly RadioButton _videoTabButton = new RadioButton { Appearance = Appearance.Button, Text = "Vidéo", AutoSize = false, Width = 68, Height = 26, TextAlign = ContentAlignment.MiddleCenter };
+        private readonly RadioButton _extrasTabButton = new RadioButton { Appearance = Appearance.Button, Text = "Extras", AutoSize = false, Width = 68, Height = 26, TextAlign = ContentAlignment.MiddleCenter };
+        private readonly RadioButton _discordTabButton = new RadioButton { Appearance = Appearance.Button, Text = "Discord", AutoSize = false, Width = 72, Height = 26, TextAlign = ContentAlignment.MiddleCenter };
+        private readonly RadioButton _debugTabButton = new RadioButton { Appearance = Appearance.Button, Text = "Debug", AutoSize = false, Width = 66, Height = 26, TextAlign = ContentAlignment.MiddleCenter };
+        private readonly RadioButton _customTabButton = new RadioButton { Appearance = Appearance.Button, Text = "Custom", AutoSize = false, Width = 72, Height = 26, TextAlign = ContentAlignment.MiddleCenter };
+        private RadioButton[] _pageButtons;
+        private SettingsPagePanel[] _pagePanels;
+
+        private readonly ComboBox _themeCombo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 285 };
+        private readonly OptionsThemeStyler _themeStyler = new OptionsThemeStyler();
+        private string SelectedTheme => _themeCombo.SelectedIndex >= 0 && _themeCombo.SelectedIndex < OptionsThemeStyler.ThemeIds.Length
+            ? OptionsThemeStyler.ThemeIds[_themeCombo.SelectedIndex] : "Light";
+
         private readonly Button _okButton = new Button { Text = "Appliquer", DialogResult = DialogResult.OK };
         private readonly Button _cancelButton = new Button { Text = "Annuler", DialogResult = DialogResult.Cancel };
         private readonly PictureBox _backgroundPreview = new PictureBox
@@ -291,7 +325,7 @@ namespace Broadcaster
             StartPosition = FormStartPosition.CenterParent;
             MaximizeBox = false;
             MinimizeBox = false;
-            ClientSize = new Size(700, 710);
+            ClientSize = new Size(700, 715);
 
             BuildLayout();
             PopulateLanguageCombo();
@@ -307,6 +341,9 @@ namespace Broadcaster
             _debugLogDiscordCheck.Checked = _initialConfig.DebugLogDiscordPresence;
             _chromaDebugCombo.SelectedIndex = Math.Max(0, Math.Min(2, _initialConfig.DebugChromaView));
             Localization.TranslateControls(this);
+            _themeStyler.Apply(this, SelectedTheme);
+            Shown += (s, e) => _themeStyler.Apply(this, SelectedTheme);
+            _themeCombo.SelectedIndexChanged += (s, e) => _themeStyler.Apply(this, SelectedTheme);
             AcceptButton = _okButton;
             CancelButton = _cancelButton;
 
@@ -367,33 +404,109 @@ namespace Broadcaster
 
         private void BuildLayout()
         {
-            var tabs = new TabControl { Location = new Point(10, 10), Size = new Size(680, 655) };
-            var generalTab = new TabPage("Général");
-            var videoTab = new TabPage("Vidéo") { AutoScroll = true };
-            tabs.TabPages.Add(generalTab);
-            tabs.TabPages.Add(videoTab);
-            var extrasTab = new TabPage("Extras") { AutoScroll = true };
-            var discordTab = new TabPage("Discord") { AutoScroll = true };
-            var debugTab = new TabPage("Debug") { AutoScroll = true };
-            tabs.TabPages.Add(extrasTab);
-            tabs.TabPages.Add(discordTab);
-            tabs.TabPages.Add(debugTab);
+            _pageButtons = new[] { _generalTabButton, _videoTabButton, _extrasTabButton, _discordTabButton, _debugTabButton, _customTabButton };
+            _pagePanels = new[] { _generalPage, _videoPage, _extrasPage, _discordPage, _debugPage, _customPage };
 
-            BuildExtrasTab(extrasTab);
-            BuildGeneralTab(generalTab);
-            BuildVideoTab(videoTab);
-            BuildDiscordTab(discordTab);
-            BuildDebugTab(debugTab);
+            int x = 0;
+            for (int i = 0; i < _pageButtons.Length; i++)
+            {
+                var button = _pageButtons[i];
+                button.Location = new Point(x, 8);
+                button.FlatStyle = FlatStyle.Flat;
+                button.Margin = new Padding(0);
+                button.Padding = new Padding(0);
+                button.TabStop = false;
+                int index = i;
+                button.CheckedChanged += (s, e) =>
+                {
+                    if (((RadioButton)s).Checked) ShowPage(index);
+                };
+                _tabStrip.Controls.Add(button);
+                x += button.Width + 4;
+            }
 
-            _okButton.Location = new Point(510, 675);
-            _cancelButton.Location = new Point(600, 675);
+            _pageHost.BorderStyle = BorderStyle.None;
+            foreach (var page in _pagePanels)
+            {
+                page.Location = new Point(0, 0);
+                page.Size = _pageHost.ClientSize;
+                page.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+                page.Visible = false;
+                _pageHost.Controls.Add(page);
+            }
 
-            Controls.Add(tabs);
+            BuildExtrasTab(_extrasPage);
+            BuildGeneralTab(_generalPage);
+            BuildVideoTab(_videoPage);
+            BuildDiscordTab(_discordPage);
+            BuildDebugTab(_debugPage);
+            BuildCustomTab(_customPage);
+
+            _okButton.Location = new Point(510, 680);
+            _cancelButton.Location = new Point(600, 680);
+
+            Controls.Add(_tabStrip);
+            Controls.Add(_pageHost);
             Controls.Add(_okButton);
             Controls.Add(_cancelButton);
+
+            ShowPage(0);
+            _generalTabButton.Checked = true;
         }
 
-        private void BuildDebugTab(TabPage page)
+        private void ShowPage(int index)
+        {
+            if (_pagePanels == null || _pageButtons == null) return;
+            index = Math.Max(0, Math.Min(index, _pagePanels.Length - 1));
+            for (int i = 0; i < _pagePanels.Length; i++)
+            {
+                bool selected = i == index;
+                if (_pagePanels[i].Visible != selected) _pagePanels[i].Visible = selected;
+                if (_pageButtons[i].Checked != selected) _pageButtons[i].Checked = selected;
+            }
+        }
+
+        private void BuildCustomTab(Panel page)
+        {
+            var heading = new Label { Text = "Apparence des options", AutoSize = true, Location = new Point(15, 20) };
+            var themeLabel = new Label { Text = "Thème de l’interface :", AutoSize = true, Location = new Point(15, 62) };
+            _themeCombo.Location = new Point(15, 87);
+            _themeCombo.Items.AddRange(new object[] {
+                Localization.T("Windows clair"), Localization.T("Windows sombre"), "Broadcaster",
+                Localization.T("Graphite"), Localization.T("Bleu nuit"), Localization.T("Gris ardoise clair"),
+                Localization.T("Sable"), Localization.T("Vert forêt"), "Windows XP (Luna)" });
+            string saved = OptionsThemeStyler.Normalize(_initialConfig.OptionsTheme);
+            _themeCombo.SelectedIndex = Math.Max(0, Array.IndexOf(OptionsThemeStyler.ThemeIds, saved));
+            var info = new Label
+            {
+                Text = "Le thème Broadcaster reprend les couleurs de la barre de volume : anthracite et bleu cyan.",
+                AutoSize = true, MaximumSize = new Size(605, 0), ForeColor = Color.DimGray,
+                Location = new Point(15, 130)
+            };
+            var hint = new Label
+            {
+                Text = "Aperçu immédiat. Enregistre le thème seul sans relancer la capture, ou utilise Appliquer pour toutes les options.",
+                AutoSize = true, MaximumSize = new Size(605, 0), ForeColor = Color.DimGray,
+                Location = new Point(15, 180)
+            };
+            var save = new Button { Text = "Enregistrer le thème", AutoSize = true, Location = new Point(15, 240) };
+            var status = new Label { AutoSize = true, MaximumSize = new Size(605, 0), Location = new Point(15, 285) };
+            save.Click += (s, e) =>
+            {
+                if (AppConfig.TrySaveOptionsTheme(SelectedTheme, out string error))
+                {
+                    _initialConfig.OptionsTheme = SelectedTheme;
+                    status.Text = Localization.T("Thème enregistré.");
+                }
+                else
+                    MessageBox.Show(this, Localization.T("Impossible d'enregistrer les options :") + " " + error,
+                        "Broadcaster", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            };
+            _themeCombo.SelectedIndexChanged += (s, e) => status.Text = "";
+            page.Controls.AddRange(new Control[] { heading, themeLabel, _themeCombo, info, hint, save, status });
+        }
+
+        private void BuildDebugTab(Panel page)
         {
             page.AutoScroll = true;
             var title = new Label
@@ -456,7 +569,7 @@ namespace Broadcaster
             _debugGpuStatus.Text = _captureSession?.ActiveGpuPipelineStatus ?? "Aucune capture en cours";
         }
 
-        private void BuildDiscordTab(TabPage page)
+        private void BuildDiscordTab(Panel page)
         {
             page.AutoScroll = true;
             var title = new Label
@@ -575,7 +688,7 @@ namespace Broadcaster
             _screenCombo.SelectedIndex = match >= 0 ? match : 0;
         }
 
-        private void BuildExtrasTab(TabPage page)
+        private void BuildExtrasTab(Panel page)
         {
             page.AutoScroll = true;
             var label = new Label
@@ -856,7 +969,7 @@ namespace Broadcaster
             RefreshBackgroundPreview();
         }
 
-        private void BuildGeneralTab(TabPage page)
+        private void BuildGeneralTab(Panel page)
         {
             var screenLabel = new Label { Text = "Écran (plein écran) :", AutoSize = true, Location = new Point(15, 15) };
             _screenCombo.Location = new Point(15, 38);
@@ -905,7 +1018,7 @@ namespace Broadcaster
             });
         }
 
-        private void BuildVideoTab(TabPage page)
+        private void BuildVideoTab(Panel page)
         {
             var profileLabel = new Label { Text = "Profil :", AutoSize = true, Location = new Point(15, 18) };
             _profileCombo.Location = new Point(65, 15);
@@ -1057,7 +1170,7 @@ namespace Broadcaster
             _resolutionCombo.SelectedIndex = matchIndex;
         }
 
-        private void BuildColorRow(TabPage page, ColorRow row, string labelText, ref int y)
+        private void BuildColorRow(Panel page, ColorRow row, string labelText, ref int y)
         {
             var label = new Label { Text = labelText, AutoSize = true, Location = new Point(15, y) };
             row.Track.Location = new Point(120, y - 5);
@@ -1458,6 +1571,7 @@ namespace Broadcaster
                 ClipDurationSeconds = (int)_clipDurationInput.Value,
                 ClipTargetFps = ClipFpsPresets[Math.Max(0, _clipFpsCombo.SelectedIndex)],
                 ClipJpegQuality = ClipQualityPresets[Math.Max(0, _clipQualityCombo.SelectedIndex)],
+                OptionsTheme = SelectedTheme,
                 Language = Localization.LanguageCodes[Math.Max(0, _languageCombo.SelectedIndex)],
                 Bindings = _bindings.Clone(),
             };

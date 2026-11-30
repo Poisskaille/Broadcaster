@@ -1,6 +1,7 @@
-﻿using System;
+using System;
 using System.Drawing;
 using System.Windows.Forms;
+using System.Runtime.InteropServices;
 
 namespace Broadcaster
 {
@@ -31,81 +32,84 @@ namespace Broadcaster
                 : IsFullGridDark(target);
         }
 
+        private const uint SrcCopy = 0x00CC0020;
+        [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
+        [DllImport("gdi32.dll")] private static extern int SetStretchBltMode(IntPtr hdc, int mode);
+        [DllImport("gdi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool StretchBlt(IntPtr dest, int xDest, int yDest,
+            int wDest, int hDest, IntPtr src, int xSrc, int ySrc, int wSrc, int hSrc, uint rop);
+
+        // Read a small nearest-neighbour desktop sample instead of allocating
+        // a full 1080p/4K bitmap. A failed read is ignored by CheckOnce().
+        private static void SampleRegion(IntPtr desktop, Rectangle region,
+            int pointsX, int pointsY, ref int darkCount, ref int totalCount)
+        {
+            using (var snapshot = new Bitmap(pointsX, pointsY))
+            {
+                using (var graphics = Graphics.FromImage(snapshot))
+                {
+                    IntPtr dest = graphics.GetHdc();
+                    try
+                    {
+                        SetStretchBltMode(dest, 3); // COLORONCOLOR
+                        if (!StretchBlt(dest, 0, 0, pointsX, pointsY, desktop,
+                            region.X, region.Y, region.Width, region.Height, SrcCopy))
+                            throw new InvalidOperationException("Desktop sample unavailable.");
+                    }
+                    finally { graphics.ReleaseHdc(dest); }
+                }
+                for (int x = 0; x < pointsX; x++)
+                for (int y = 0; y < pointsY; y++)
+                {
+                    Color pixel = snapshot.GetPixel(x, y);
+                    totalCount++;
+                    if ((pixel.R + pixel.G + pixel.B) / 3 <= BrightnessThreshold)
+                        darkCount++;
+                }
+            }
+        }
+
         private static bool IsFullGridDark(Control target)
         {
             Size size = target.ClientSize;
             if (size.Width <= 0 || size.Height <= 0) return false;
-
-            Point screenLocation = target.PointToScreen(Point.Empty);
-
-            using (var snapshot = new Bitmap(size.Width, size.Height))
+            IntPtr desktop = GetDC(IntPtr.Zero);
+            if (desktop == IntPtr.Zero) throw new InvalidOperationException("Desktop unavailable.");
+            try
             {
-                using (var g = Graphics.FromImage(snapshot))
-                    g.CopyFromScreen(screenLocation, Point.Empty, size);
-
-                int darkCount = 0, totalCount = 0;
-
-                for (int gx = 0; gx < GridSize; gx++)
-                {
-                    for (int gy = 0; gy < GridSize; gy++)
-                    {
-                        int x = (int)((gx + 0.5) * size.Width / GridSize);
-                        int y = (int)((gy + 0.5) * size.Height / GridSize);
-                        if (x < 0 || x >= size.Width || y < 0 || y >= size.Height) continue;
-
-                        Color pixel = snapshot.GetPixel(x, y);
-                        int brightness = (pixel.R + pixel.G + pixel.B) / 3;
-
-                        totalCount++;
-                        if (brightness <= BrightnessThreshold) darkCount++;
-                    }
-                }
-
-                return totalCount > 0 && (double)darkCount / totalCount >= DarkFractionRequired;
+                int dark = 0, total = 0;
+                SampleRegion(desktop, new Rectangle(target.PointToScreen(Point.Empty), size),
+                    GridSize, GridSize, ref dark, ref total);
+                return total > 0 && (double)dark / total >= DarkFractionRequired;
             }
+            finally { ReleaseDC(IntPtr.Zero, desktop); }
         }
 
         private static bool IsBorderDark(Control target, int borderThickness)
         {
             Size size = target.ClientSize;
             if (size.Width <= borderThickness * 2 || size.Height <= borderThickness * 2) return false;
-
-            Point screenLocation = target.PointToScreen(Point.Empty);
-            int darkCount = 0, totalCount = 0;
-
-            void SampleStrip(int x, int y, int w, int h, int pointsX, int pointsY)
+            Point origin = target.PointToScreen(Point.Empty);
+            IntPtr desktop = GetDC(IntPtr.Zero);
+            if (desktop == IntPtr.Zero) throw new InvalidOperationException("Desktop unavailable.");
+            try
             {
-                if (w <= 0 || h <= 0) return;
-
-                using (var strip = new Bitmap(w, h))
-                {
-                    using (var g = Graphics.FromImage(strip))
-                        g.CopyFromScreen(screenLocation.X + x, screenLocation.Y + y, 0, 0, new Size(w, h));
-
-                    for (int gx = 0; gx < pointsX; gx++)
-                    {
-                        for (int gy = 0; gy < pointsY; gy++)
-                        {
-                            int px = Math.Min(w - 1, (int)((gx + 0.5) * w / pointsX));
-                            int py = Math.Min(h - 1, (int)((gy + 0.5) * h / pointsY));
-
-                            Color pixel = strip.GetPixel(px, py);
-                            int brightness = (pixel.R + pixel.G + pixel.B) / 3;
-
-                            totalCount++;
-                            if (brightness <= BrightnessThreshold) darkCount++;
-                        }
-                    }
-                }
+                int dark = 0, total = 0;
+                SampleRegion(desktop, new Rectangle(origin.X, origin.Y, size.Width, borderThickness),
+                    GridSize, 1, ref dark, ref total);
+                SampleRegion(desktop, new Rectangle(origin.X, origin.Y + size.Height - borderThickness, size.Width, borderThickness),
+                    GridSize, 1, ref dark, ref total);
+                SampleRegion(desktop, new Rectangle(origin.X, origin.Y, borderThickness, size.Height),
+                    1, GridSize, ref dark, ref total);
+                SampleRegion(desktop, new Rectangle(origin.X + size.Width - borderThickness, origin.Y, borderThickness, size.Height),
+                    1, GridSize, ref dark, ref total);
+                return total > 0 && (double)dark / total >= DarkFractionRequired;
             }
-
-            SampleStrip(0, 0, size.Width, borderThickness, 8, 1);
-            SampleStrip(0, size.Height - borderThickness, size.Width, borderThickness, 8, 1);
-            SampleStrip(0, 0, borderThickness, size.Height, 1, 8);
-            SampleStrip(size.Width - borderThickness, 0, borderThickness, size.Height, 1, 8);
-
-            return totalCount > 0 && (double)darkCount / totalCount >= DarkFractionRequired;
+            finally { ReleaseDC(IntPtr.Zero, desktop); }
         }
+
     }
 
     /// <summary>

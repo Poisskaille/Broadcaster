@@ -75,6 +75,8 @@ namespace Broadcaster
         private long _lastDebugGeneratedSamples;
         private int _lastExtraFramesPresented;
         private double _lastDrawMs;
+        private double _lastUploadMs;
+        private double _lastPipelineMs;
         private long _generatedSamples;
         public long GeneratedSamples => Interlocked.Read(ref _generatedSamples);
         // When the user requests a pixel format explicitly, SourceReader is not
@@ -823,23 +825,26 @@ namespace Broadcaster
                         RetryInterpolationIfReady();
                         ResizeSwapChainIfNecessary();
                         if (_interpolateFrames) RefreshMonitorRate();
+                        long uploadStart = Stopwatch.GetTimestamp();
                         UploadSample(sample);
-                        long drawStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                        long drawStart = Stopwatch.GetTimestamp();
                         int displayed = Draw();
+                        long drawEnd = Stopwatch.GetTimestamp();
+                        const double msPerSecond = 1000.0;
+                        _lastUploadMs = (drawStart - uploadStart) * msPerSecond / Stopwatch.Frequency;
+                        _lastDrawMs = (drawEnd - drawStart) * msPerSecond / Stopwatch.Frequency;
+                        _lastPipelineMs = (drawEnd - uploadStart) * msPerSecond / Stopwatch.Frequency;
                         Interlocked.Add(ref _presentedSamples, displayed);
                         if (_interpolateFrames && displayed > 1)
                         {
-                            double drawMs = (System.Diagnostics.Stopwatch.GetTimestamp() - drawStart) *
-                                1000.0 / System.Diagnostics.Stopwatch.Frequency;
-                            // Automatically return to native preview if multi-frame
-                            // presentation repeatedly exceeds the HDMI frame budget.
-                            _lastDrawMs = drawMs;
-                            if (drawMs > 1600.0 / EffectiveSourceFps)
+                            // Include the upload in the budget: the HDMI reader is blocked
+                            // by both operations. Allow some VSync/timer jitter.
+                            if (_lastPipelineMs > 1200.0 / EffectiveSourceFps)
                                 _slowInterpolationFrames++;
                             else
-                                _slowInterpolationFrames = 0;
-                            if (_slowInterpolationFrames >= 4)
-                                SuspendInterpolation(Localization.F("Interpolation temporarily suspended: drawMs={0:0.00} sourceFps={1:0.00} monitorHz={2:0.00}", drawMs, EffectiveSourceFps, _monitorRefreshHz));
+                                _slowInterpolationFrames = Math.Max(0, _slowInterpolationFrames - 1);
+                            if (_slowInterpolationFrames >= 3)
+                                SuspendInterpolation(Localization.F("Interpolation temporarily suspended: pipelineMs={0:0.00} sourceFps={1:0.00} monitorHz={2:0.00}", _lastPipelineMs, EffectiveSourceFps, _monitorRefreshHz));
                         }
                         framesInWindow++;
                         if (fpsClock.ElapsedMilliseconds >= 2000)
@@ -1633,6 +1638,10 @@ namespace Broadcaster
                 recvRate, presentRate, genRate, _lastExtraFramesPresented,
                 _canGenerateFrames ? 1 : 0, _interpolationSuspended ? 1 : 0, _lastDrawMs,
                 _historyResets, _pacedFrameWaits));
+            FrameGenerationDebugLog.Log(DebugLogFlags.FrameGeneration,
+                "Pipeline sample: CPU upload submission=" + _lastUploadMs.ToString("0.00") +
+                " ms, CPU draw+Present=" + _lastDrawMs.ToString("0.00") +
+                " ms, total=" + _lastPipelineMs.ToString("0.00") + " ms");
             _lastDebugLogTick = now;
             _lastDebugReceivedSamples = received;
             _lastDebugPresentedSamples = presented;
@@ -1740,13 +1749,18 @@ namespace Broadcaster
                     context.Draw(3, 0);
                     // If the monitor cannot hold all requested V-Sync intervals,
                     // avoid turning the HDMI reader into a slow presentation loop.
-                    PresentNative(_monitorRefreshHz >= EffectiveSourceFps * (extraFrames + 1) - 0.5);
+                    bool syncSlot = _monitorRefreshHz >= EffectiveSourceFps * (extraFrames + 1) - 0.5;
+                    PresentNative(syncSlot);
                     Interlocked.Increment(ref _generatedSamples);
                     // DXGI V-Sync cannot guarantee evenly spaced 60 -> 120
                     // presents on e.g. a 180 Hz monitor (1.5 refreshes/frame).
                     // Time each interpolation slot even WITH V-Sync enabled.
                     // Still bounded by a single source-frame interval.
-                    WaitUntilInterpolationSlot(cycleStart, stepMs * i);
+                    double refreshPeriodMs = 1000.0 / Math.Max(1.0, _monitorRefreshHz);
+                    // When VSync exactly matches the slot duration, the Present
+                    // sequence itself supplies pacing; avoid a second CPU wait.
+                    if (!_previewVsync || !syncSlot || Math.Abs(refreshPeriodMs - stepMs) > 0.25)
+                        WaitUntilInterpolationSlot(cycleStart, stepMs * i);
                 }
                 context.PixelShader.SetShaderResource(4, null);
                 context.PixelShader.SetShaderResource(5, null);
@@ -1761,7 +1775,6 @@ namespace Broadcaster
             // No synthetic frame was needed: original GPU output remains valid.
             // The last image of each sequence is always the real capture frame.
             PresentNative();
-            _lastDrawMs = 0;
             var tmpTex = _interpPrevious;
             _interpPrevious = _interpCurrent;
             _interpCurrent = tmpTex;

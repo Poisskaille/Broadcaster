@@ -61,6 +61,7 @@ namespace Broadcaster
         public int ClipJpegQuality { get; set; } = 85;
         // auto = langue Windows (anglais si non prise en charge); sinon code de langue explicite.
         public string Language { get; set; } = "auto";
+        public string OptionsTheme { get; set; } = "Light";
 
         private static string ConfigPath
         {
@@ -191,6 +192,27 @@ namespace Broadcaster
             }
         }
 
+        // Independent appearance save: no capture restart or unrelated settings writes.
+        public static bool TrySaveOptionsTheme(string theme, out string error)
+        {
+            lock (ConfigSync)
+            {
+                try
+                {
+                    var values = ReadIni(ConfigPath);
+                    values["OptionsTheme"] = OptionsThemeStyler.Normalize(theme);
+                    WriteAtomic(ConfigPath, values);
+                    error = null;
+                    return true;
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    error = ex.Message;
+                    return false;
+                }
+            }
+        }
+
         public static AppConfig Load()
         {
             var config = new AppConfig();
@@ -270,6 +292,8 @@ namespace Broadcaster
 
                 if (values.TryGetValue("Language", out var lang))
                     config.Language = Localization.NormalizeMode(lang);
+                if (values.TryGetValue("OptionsTheme", out var theme))
+                    config.OptionsTheme = OptionsThemeStyler.Normalize(theme);
 
                 if (values.TryGetValue("ClipsEnabled", out var ce) && bool.TryParse(ce, out var enabled))
                     config.ClipsEnabled = enabled;
@@ -342,6 +366,7 @@ namespace Broadcaster
                     Put("ClipTargetFps", ClipTargetFps);
                     Put("ClipJpegQuality", ClipJpegQuality);
                     Put("Language", Localization.NormalizeMode(Language));
+                    Put("OptionsTheme", OptionsThemeStyler.Normalize(OptionsTheme));
                     Put("AutoReloadOnStart", AutoReloadOnStart);
                     // Ecrire le fichier independant en premier : s'il reste valide,
                     // un probleme d'ecriture du fichier global ne perd pas Discord.

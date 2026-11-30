@@ -174,7 +174,7 @@ namespace Broadcaster
             _discordPresence.Apply(_config.DiscordPresence);
             Localization.UseLanguage(_config.Language);
             EnterFullscreen();
-            _clipRegionTimer.Start();
+            // Started only once the replay buffer is running.
             _sleepTimer.Start();
             ApplyDebugOverlaySetting();
 
@@ -471,6 +471,10 @@ namespace Broadcaster
         // --- Image "pas de signal" ---
         private bool SampleIsDark()
         {
+            // Avoid desktop readback while the window cannot show video.
+            if (_isOptionsOpen || WindowState == FormWindowState.Minimized ||
+                !_renderSurface.Visible || !_renderSurface.IsHandleCreated)
+                throw new InvalidOperationException("Video surface is not visible.");
             return ScreenDarknessSampler.IsControlDark(_renderSurface, _noSignalPictureBox.Visible);
         }
 
@@ -610,6 +614,7 @@ namespace Broadcaster
         private void StartCaptureFromConfig(ColorProfile recoveryProfile = null)
         {
             // L'ancienne session ne doit pas rester dans le replay après un reload.
+            _clipRegionTimer.Stop();
             _clipRecorder.Stop();
             try
             {
@@ -666,6 +671,7 @@ namespace Broadcaster
                             _config.Width, _config.Height, _config.ClipTargetFps,
                             _config.ClipJpegQuality);
                         UpdateClipCaptureBounds();
+                        _clipRegionTimer.Start();
                     }
                     catch (Exception clipError)
                     {

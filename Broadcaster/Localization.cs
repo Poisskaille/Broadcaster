@@ -100,6 +100,19 @@ namespace Broadcaster
 
         private static readonly Dictionary<string, string> English = new Dictionary<string, string>(StringComparer.Ordinal)
         {
+            ["Apparence des options"] = "Settings appearance",
+            ["Thème de l’interface :"] = "Interface theme:",
+            ["Windows clair"] = "Windows Light",
+            ["Windows sombre"] = "Windows Dark",
+            ["Graphite"] = "Graphite",
+            ["Bleu nuit"] = "Midnight Blue",
+            ["Gris ardoise clair"] = "Light Slate",
+            ["Sable"] = "Sand",
+            ["Vert forêt"] = "Forest Green",
+            ["Le thème Broadcaster reprend les couleurs de la barre de volume : anthracite et bleu cyan."] = "The Broadcaster theme uses the volume overlay colors: charcoal and cyan blue.",
+            ["Aperçu immédiat. Enregistre le thème seul sans relancer la capture, ou utilise Appliquer pour toutes les options."] = "Live preview. Save just the theme without restarting capture, or use Apply for all settings.",
+            ["Enregistrer le thème"] = "Save theme",
+            ["Thème enregistré."] = "Theme saved.",
             // Options / General
             ["Général"] = "General",
             ["Vidéo"] = "Video",
